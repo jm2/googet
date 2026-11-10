@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -137,7 +138,10 @@ func resolveReplacements(ctx context.Context, ps *goolib.PkgSpec, dbOnly bool, d
 	return nil
 }
 
-func installDeps(ctx context.Context, ps *goolib.PkgSpec, cache string, rm client.RepoMap, archs []string, dbOnly, force bool, downloader *client.Downloader, db *googetdb.GooDB) error {
+// installDeps installs the dependencies of ps and then removes the packages it
+// replaces. chain lists the packages whose dependencies are being installed
+// further up the call stack.
+func installDeps(ctx context.Context, ps *goolib.PkgSpec, cache string, rm client.RepoMap, archs []string, dbOnly, force bool, downloader *client.Downloader, db *googetdb.GooDB, chain []goolib.PackageInfo) error {
 	logger.Infof("Resolving conflicts and dependencies for %s %s version %s", ps.Arch, ps.Name, ps.Version)
 	if err := resolveConflicts(ps, db); err != nil {
 		return err
@@ -169,7 +173,7 @@ func installDeps(ctx context.Context, ps *goolib.PkgSpec, cache string, rm clien
 		}
 
 		logger.Infof("Dependency found: %s.%s %s (provides %s) is available", spec.Name, spec.Arch, spec.Version, pi.Name)
-		if err := FromRepo(ctx, goolib.PackageInfo{Name: spec.Name, Arch: spec.Arch, Ver: spec.Version}, repo, cache, rm, archs, dbOnly, force, downloader, db); err != nil {
+		if err := fromRepo(ctx, goolib.PackageInfo{Name: spec.Name, Arch: spec.Arch, Ver: spec.Version}, repo, cache, rm, archs, dbOnly, force, downloader, db, chain); err != nil {
 			return err
 		}
 	}
@@ -178,6 +182,15 @@ func installDeps(ctx context.Context, ps *goolib.PkgSpec, cache string, rm clien
 
 // FromRepo installs a package and all dependencies from a repository.
 func FromRepo(ctx context.Context, pi goolib.PackageInfo, repo, cache string, rm client.RepoMap, archs []string, dbOnly, force bool, downloader *client.Downloader, db *googetdb.GooDB) error {
+	return fromRepo(ctx, pi, repo, cache, rm, archs, dbOnly, force, downloader, db, nil)
+}
+
+// fromRepo is FromRepo for a package that is a dependency of the packages in
+// chain. A package whose name and arch are already in chain depends on itself
+// through a cycle, which is an error: installing it would recurse forever.
+// That includes a dependency on a different version of a package in chain,
+// which can't be installed alongside it; the error shows the versions.
+func fromRepo(ctx context.Context, pi goolib.PackageInfo, repo, cache string, rm client.RepoMap, archs []string, dbOnly, force bool, downloader *client.Downloader, db *googetdb.GooDB, chain []goolib.PackageInfo) error {
 	if goolib.Interrupted() != nil {
 		return goolib.ErrInterrupted
 	}
@@ -207,7 +220,15 @@ func FromRepo(ctx context.Context, pi goolib.PackageInfo, repo, cache string, rm
 	if err != nil {
 		return err
 	}
-	if err := installDeps(ctx, rs.PackageSpec, cache, rm, archs, dbOnly, force, downloader, db); err != nil {
+	this := goolib.PackageInfo{Name: rs.PackageSpec.Name, Arch: rs.PackageSpec.Arch, Ver: rs.PackageSpec.Version}
+	if i := slices.IndexFunc(chain, func(c goolib.PackageInfo) bool { return c.Name == this.Name && c.Arch == this.Arch }); i >= 0 {
+		var path []string
+		for _, c := range append(slices.Clone(chain[i:]), this) {
+			path = append(path, c.String())
+		}
+		return fmt.Errorf("cannot install %s.%s: dependency cycle %s", chain[0].Name, chain[0].Arch, strings.Join(path, " -> "))
+	}
+	if err := installDeps(ctx, rs.PackageSpec, cache, rm, archs, dbOnly, force, downloader, db, append(slices.Clone(chain), this)); err != nil {
 		return err
 	}
 	if goolib.Interrupted() != nil {
@@ -811,7 +832,14 @@ func installPkgInner(pkg string, ps *goolib.PkgSpec, dbOnly, force bool, db *goo
 	return insFiles, nil
 }
 
+// listDeps adds pi and, transitively, its dependencies to dl for the install
+// prompt and dry run. It lists each package once and doesn't report a
+// dependency cycle, which fromRepo then refuses to install, so the preview of
+// a cyclic install succeeds while the install fails.
 func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib.PackageInfo, archs []string, db *googetdb.GooDB) ([]goolib.PackageInfo, error) {
+	if slices.ContainsFunc(dl, func(d goolib.PackageInfo) bool { return d.Name == pi.Name && d.Arch == pi.Arch }) {
+		return dl, nil
+	}
 	rs, err := client.FindRepoSpec(pi, rm[repo])
 	if err != nil {
 		return nil, err
