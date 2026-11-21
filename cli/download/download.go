@@ -45,6 +45,10 @@ func (*downloadCmd) Usage() string {
 	return fmt.Sprintf(`%s download [-sources repo1,repo2...] [-download_dir <dir>] <name>...
 	Download packages without installing them, to -download_dir or, if it
 	isn't set, the current directory. Flags go before the package names.
+	download also runs without administrator privileges, and then needs
+	write access to the destination. An unelevated run never updates the
+	repo index cache, so a stale index is fetched again on every unelevated
+	run until an elevated run refreshes the cache.
 `, filepath.Base(os.Args[0]))
 }
 
@@ -53,8 +57,18 @@ func (cmd *downloadCmd) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&cmd.sources, "sources", "", "comma separated list of sources, setting this overrides local .repo files")
 }
 
+// AllowUnelevated reports that download may always run without the admin
+// check and the lock. An unelevated download opens no database, and the
+// Downloader from cli.NewDownloader doesn't write the repo index cache, so it
+// writes nothing under the googet root itself. It writes the packages only to
+// -download_dir or the current directory, with the user's own token, so the
+// destination's ACL is what controls where they can go.
+func (*downloadCmd) AllowUnelevated() bool { return true }
+
+var _ cli.AllowUnelevated = (*downloadCmd)(nil)
+
 func (cmd *downloadCmd) Execute(ctx context.Context, flags *flag.FlagSet, _ ...interface{}) subcommands.ExitStatus {
-	if cli.RefuseUnlessPrivileged(ctx) {
+	if cli.RefuseUnlessAllowed(ctx, cmd) {
 		logger.Error("Downloading packages requires administrator privileges.")
 		return subcommands.ExitFailure
 	}

@@ -410,8 +410,8 @@ func TestClassifyCommands(t *testing.T) {
 		{"install -reinstall -dry_run pkg", cli.Privileged},
 		{"install -dry_run -redownload pkg", cli.Privileged},
 		{"install -dry_run -reinstall=false pkg", cli.UnelevatedRun},
-		{"download pkg", cli.Privileged},
-		{"download -download_dir x pkg", cli.Privileged},
+		{"download pkg", cli.UnelevatedRun},
+		{"download -download_dir x pkg", cli.UnelevatedRun},
 		{"check", cli.Privileged},
 		{"check -dry_run", cli.Privileged},
 		{"verify pkg", cli.Privileged},
@@ -433,7 +433,7 @@ func TestClassifyCommands(t *testing.T) {
 // implement cli.AllowUnelevated and cli.LockFree, so adding one is a visible,
 // reviewed change.
 func TestAllowUnelevatedAllowlist(t *testing.T) {
-	wantAllow := []string{"available", "install", "installed", "latest", "listrepos", "remove", "update"}
+	wantAllow := []string{"available", "download", "install", "installed", "latest", "listrepos", "remove", "update"}
 	wantLockFree := []string{"installed", "listrepos"}
 	var gotAllow, gotLockFree []string
 	subcommands.DefaultCommander.VisitCommands(func(_ *subcommands.CommandGroup, c subcommands.Command) {
@@ -655,7 +655,6 @@ func TestExecuteRefusesUnelevatedFirst(t *testing.T) {
 		{"install", "pkg"},
 		{"update"},
 		{"update", "-dry_run=false"},
-		{"download", "pkg"},
 		{"remove", "pkg"},
 		{"check"},
 		{"clean", "-all"},
@@ -693,26 +692,35 @@ func TestExecuteRefusesUnelevatedFirst(t *testing.T) {
 
 // readOnlyRoot returns fixtureRoot's root with a googet.conf that allows HTTP
 // repos, a repos folder naming a repo served by a test server, and a stale
-// cache entry for that repo. The repo
-// has A 2.0.0@1, an update for the installed A, and C 1.0.0@1. Everything
-// under the root is backdated, so any write moves an mtime.
+// cache entry for that repo. The repo has A 2.0.0@1, an update for the
+// installed A, and C 1.0.0@1, whose package file the server also serves.
+// Everything under the root is backdated, so any write moves an mtime.
 func readOnlyRoot(t *testing.T) string {
 	t.Helper()
+	gooDir := t.TempDir()
+	c := testutil.GenGoo(t, gooDir, t.TempDir(), goolib.PkgSpec{Name: "C", Arch: "noarch", Version: "1.0.0@1"})
+	cGoo, err := os.ReadFile(filepath.Join(gooDir, c.Source))
+	if err != nil {
+		t.Fatal(err)
+	}
 	specs := []goolib.RepoSpec{
 		{Source: "A.noarch.2.0.0@1.goo", PackageSpec: &goolib.PkgSpec{Name: "A", Arch: "noarch", Version: "2.0.0@1"}},
-		{Source: "C.noarch.1.0.0@1.goo", PackageSpec: &goolib.PkgSpec{Name: "C", Arch: "noarch", Version: "1.0.0@1"}},
+		c,
 	}
 	j, err := json.Marshal(specs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/index" {
+		switch r.URL.Path {
+		case "/index":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(j)
+		case "/" + c.Source:
+			w.Write(cGoo)
+		default:
 			http.NotFound(w, r)
-			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(j)
 	}))
 	t.Cleanup(srv.Close)
 
@@ -783,6 +791,45 @@ func TestRunUnelevatedReadsLeaveRootUnchanged(t *testing.T) {
 	}
 }
 
+// TestRunUnelevatedDownload checks that download runs unelevated when the
+// admin check fails: it writes the package only to -download_dir, without
+// taking the lock, and leaves every name, byte and mtime under the root
+// unchanged, including the stale repo index cache.
+func TestRunUnelevatedDownload(t *testing.T) {
+	root := readOnlyRoot(t)
+	dir := t.TempDir()
+	before := testutil.TreeSnapshot(t, root)
+
+	res := runGooget(t, false, "-root", root, "-noconfirm", "download", "-download_dir", dir, "C")
+
+	if res.code != 0 {
+		t.Errorf("unelevated googet download exit code = %d, want 0; output:\n%s", res.code, res.output())
+	}
+	if !res.spies["isAdmin"] || res.spies["obtainLock"] {
+		t.Errorf("unelevated googet download called spies %v, want only isAdmin", res.spies)
+	}
+	if got, want := dirNames(t, dir), []string{"C.noarch.1.0.0@1.goo"}; !slices.Equal(got, want) {
+		t.Errorf("unelevated googet download left %q in -download_dir, want %q", got, want)
+	}
+	if diff := cmp.Diff(before, testutil.TreeSnapshot(t, root)); diff != "" {
+		t.Errorf("unelevated googet download changed the root (-before +after):\n%s", diff)
+	}
+}
+
+// dirNames returns the names of the entries in dir, sorted.
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
 // TestRunUnelevatedWritesStayPrivileged checks that commands and flags that
 // write or run package code still go through the admin check unelevated, and
 // that the failed check leaves the root unchanged.
@@ -792,7 +839,6 @@ func TestRunUnelevatedWritesStayPrivileged(t *testing.T) {
 		{"install", "C"},
 		{"install", "-dry_run", "-reinstall", "A"},
 		{"install", "-dry_run", "-redownload", "-reinstall", "A"},
-		{"download", "C"},
 		{"check"},
 		{"check", "-dry_run"},
 		{"verify", "A"},
@@ -815,28 +861,42 @@ func TestRunUnelevatedWritesStayPrivileged(t *testing.T) {
 	}
 }
 
+// downloadDirArg stands, in a test's googet arguments, for a temporary
+// directory that the test creates.
+const downloadDirArg = "<download_dir>"
+
 // TestRunElevatedAllowUnelevated checks elevated runs of commands that may
 // run unelevated, against a root with a stale repo index cache. A
 // cli.LockFree command still runs without the admin check, the lock and
 // googet.log. Any other command takes the privileged path: the admin check
 // passes, it takes the lock, writes googet.log and, if it reads the index,
-// refreshes the stale cache.
+// refreshes the stale cache. An argument equal to downloadDirArg is replaced
+// with a fresh directory, which must then hold exactly wantFiles.
 func TestRunElevatedAllowUnelevated(t *testing.T) {
 	for _, tc := range []struct {
 		args        []string
 		wantOut     string
 		privileged  bool
 		wantRefresh bool
+		wantFiles   []string
 	}{
 		{args: []string{"remove", "-dry_run", "A"}, wantOut: "Dry run", privileged: true},
 		{args: []string{"latest", "A"}, wantOut: "2.0.0@1", privileged: true, wantRefresh: true},
 		{args: []string{"update", "-dry_run"}, wantOut: "Dry run", privileged: true, wantRefresh: true},
+		{args: []string{"download", "-download_dir", downloadDirArg, "C"}, privileged: true, wantRefresh: true, wantFiles: []string{"C.noarch.1.0.0@1.goo"}},
 		{args: []string{"installed"}, wantOut: "A.noarch"},
 		{args: []string{"listrepos"}, wantOut: "test"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			root := readOnlyRoot(t)
-			res := runGooget(t, true, append([]string{"-root", root, "-noconfirm", "-system_log=false"}, tc.args...)...)
+			dir := t.TempDir()
+			args := slices.Clone(tc.args)
+			for i, a := range args {
+				if a == downloadDirArg {
+					args[i] = dir
+				}
+			}
+			res := runGooget(t, true, append([]string{"-root", root, "-noconfirm", "-system_log=false"}, args...)...)
 			if res.code != 0 {
 				t.Errorf("elevated googet %q exit code = %d, want 0; output:\n%s", tc.args, res.code, res.output())
 			}
@@ -864,6 +924,9 @@ func TestRunElevatedAllowUnelevated(t *testing.T) {
 			}
 			if refreshed := string(b) != "[]"; refreshed != tc.wantRefresh {
 				t.Errorf("elevated googet %q left the cache holding %q; refreshed: %v, want %v", tc.args, b, refreshed, tc.wantRefresh)
+			}
+			if got := dirNames(t, dir); !slices.Equal(got, tc.wantFiles) {
+				t.Errorf("elevated googet %q left %q in the download directory, want %q", tc.args, got, tc.wantFiles)
 			}
 		})
 	}
