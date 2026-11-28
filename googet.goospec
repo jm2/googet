@@ -1,8 +1,12 @@
-{{$version := "3.5.0@0" -}}
+{{$version := "3.5.0-rc1@0" -}}
+{{/* Pass -var:arch=arm64 to goopack to build the arm64 package; other archs fail to build. */ -}}
+{{$arch := "x86_64" -}}{{$goarch := "amd64" -}}
+{{if .arch}}{{$arch = .arch}}{{end -}}
+{{if eq $arch "arm64"}}{{$goarch = "arm64"}}{{else if ne $arch "x86_64"}}{{$goarch = "unsupported"}}{{end -}}
 {
   "name": "googet",
   "version": "{{$version}}",
-  "arch": "x86_64",
+  "arch": "{{$arch}}",
   "authors": "ajackura@google.com",
   "license": "http://www.apache.org/licenses/LICENSE-2.0",
   "description": "GooGet Package Manager",
@@ -15,6 +19,16 @@
     "path": "install.ps1"
   },
   "releaseNotes": [
+    "3.5.0-rc1 - Release candidate for 3.5.0, with these changes as well as those listed under 3.5.0:",
+    "       - Roll back a failed install's files, and kill installer process trees after installtimeout (default 4h).",
+    "       - Windows: watch installers for inactivity and dialogs nobody can answer (inactivitytimeout, inactivitymode; default monitor).",
+    "       - Reject package paths that escape the extraction directory, and record real file checksums for -db_only installs.",
+    "       - Add 'googet remove -skip_uninstaller', and don't download a package again just to remove it.",
+    "       - Let installed, listrepos and remove, addrepo and rmrepo -dry_run run unelevated, reading the database and cache read-only.",
+    "       - Create the root only after the admin check, with a protected ACL on Windows, and check the files in it before using them.",
+    "       - Write repo files and the index cache atomically, keep five rotated log files and set a database busy timeout.",
+    "       - Don't retry downloads that fail permanently, and remove empty files left by failed downloads.",
+    "       - Reject flags after package names and unexpected arguments.",
     "3.5.0  - Feat: Read zstd-compressed packages (detected from the magic bytes) as well as gzip.",
     "       - Add the goopack -compression flag (gzip or zstd); gzip remains the default. Older clients cannot read zstd packages.",
     "       - Fix: 'googet verify' no longer fails with EOF when running the verify command from a cached package.",
@@ -99,8 +113,8 @@
   }],
   "build": {
     "windows":  "c:/Windows/System32/cmd.exe",
-    "windowsArgs": ["/c", "go build -ldflags=-X=main.version={{$version}} -o googet.exe"],
+    "windowsArgs": ["/c", "set GOOS=windows&& set GOARCH={{$goarch}}&& go build -ldflags=-X=main.version={{$version}} -o googet.exe"],
     "linux": "/bin/bash",
-    "linuxArgs": ["-c", "GOOS=windows go build -ldflags='-X main.version={{$version}}'"]
+    "linuxArgs": ["-c", "GOOS=windows GOARCH={{$goarch}} go build -ldflags='-X main.version={{$version}}' -o googet.exe"]
   }
 }

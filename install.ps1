@@ -1,4 +1,5 @@
-# Sets the owner and permissions of the GooGet root, then adds it to the
+# Sets the owner and permissions of the GooGet root, creates its repos folder
+# and a commented googet.conf if they are missing, then adds the root to the
 # machine GooGetRoot and Path environment variables.
 #
 # Canonical owner and protected DACL (verified in
@@ -203,10 +204,85 @@ function Set-GooGetEnvironment([string]$root) {
   }
 }
 
+# Written to googet.conf on a new install. Every setting is commented out, so
+# googet uses its defaults until someone edits the file.
+$defaultConf = @'
+# GooGet configuration. Uncomment a setting to change its default.
+# See https://github.com/google/googet#conf-file for details.
+
+# Architectures whose packages may be installed (default: derived from the
+# system).
+#archs: [noarch, x86_64]
+
+# How long a downloaded repo index is used before it's fetched again.
+#cachelife: 3m
+
+# How old the googet lock file must be before it's treated as stale.
+#lockfilemaxage: 24h
+
+# How long to wait for a server, or for more data during a download, before
+# treating the transfer as stalled.
+#stalltimeout: 2m
+
+# Proxy server for repo and package downloads.
+#proxyserver: http://proxy.example.com:3128
+
+# Allow plain HTTP repos.
+#allowunsafeurl: false
+
+# Fail an install that would overwrite files owned by another package.
+#strictconflicts: false
+
+# Show a download progress bar and install spinner on interactive terminals.
+#progress: true
+
+# How long an installer, uninstaller or verify command may run before it's
+# killed; 0 disables the limit.
+#installtimeout: 4h
+
+# How long such a command may go without activity (minimum 1m, 0 disables),
+# and what to do then: monitor (log a warning), enforce (kill it) or off.
+#inactivitytimeout: 5m
+#inactivitymode: monitor
+'@
+
+# Creates the repos folder and a commented googet.conf in the root, unless
+# they already exist. An existing googet.conf is never changed. googet checks
+# the root's contents, and creates the cache folder and database, when it
+# runs. No repo is added.
+function Initialize-GooGetRootContents([string]$root) {
+  $repos = Join-Path $root 'repos'
+  if ($null -eq (Get-PathAttributesIfPresent $repos)) {
+    [System.IO.Directory]::CreateDirectory($repos) | Out-Null
+    Write-Host "Created $repos."
+  }
+  $conf = Join-Path $root 'googet.conf'
+  if ($null -ne (Get-PathAttributesIfPresent $conf)) {
+    return
+  }
+  try {
+    # CreateNew fails rather than overwrite a googet.conf created meanwhile.
+    $stream = [System.IO.File]::Open($conf, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+  } catch [System.IO.IOException] {
+    if ($null -ne (Get-PathAttributesIfPresent $conf)) {
+      return
+    }
+    throw
+  }
+  try {
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes(($defaultConf -replace "`r?`n", "`r`n") + "`r`n")
+    $stream.Write($bytes, 0, $bytes.Length)
+  } finally {
+    $stream.Dispose()
+  }
+  Write-Host "Created $conf."
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
   try {
     $root = Resolve-GooGetRootPath $GooGetRoot
     Set-GooGetRootPermissions $root
+    Initialize-GooGetRootContents $root
     if (-not $SkipEnvironment) {
       Set-GooGetEnvironment $root
     }

@@ -1,0 +1,346 @@
+name: Release
+
+# Builds googet for Windows x64 and ARM64 and publishes a GitHub release with,
+# per architecture:
+#   - the portable googet.exe, zipped with its licence notices (a bare .exe is
+#     published only if googet.exe is the sole portable file),
+#   - the googet package (.goo), built from googet.goospec, and
+#   - an Inno Setup installer that bootstraps the googet package on machines
+#     that don't have googet yet.
+# The version comes from googet.goospec. Versions with a pre-release suffix,
+# such as 3.5.0-rc1, are published as pre-releases.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      pkg_version: ${{ steps.version.outputs.pkg_version }}
+      file_version: ${{ steps.version.outputs.file_version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Read version from googet.goospec
+      id: version
+      shell: bash
+      run: |
+        pkg_version=$(sed -n 's/^{{\$version := "\(.*\)" -}}$/\1/p' googet.goospec | head -n 1)
+        version=${pkg_version%@*}
+        if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          echo "Unexpected version '$pkg_version' in googet.goospec" >&2
+          exit 1
+        fi
+        if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
+          echo "Tag $GITHUB_REF_NAME does not match googet.goospec version v$version" >&2
+          exit 1
+        fi
+        prerelease=false
+        if [[ $version == *-* ]]; then
+          prerelease=true
+        fi
+        {
+          echo "version=$version"
+          echo "pkg_version=$pkg_version"
+          echo "file_version=${version%%-*}.0"
+          echo "prerelease=$prerelease"
+        } >> "$GITHUB_OUTPUT"
+
+  # The same checks as go.yml, so a release is only built from a commit whose
+  # tests pass on Linux and Windows.
+  test:
+    strategy:
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: 'stable'
+        check-latest: true
+
+    - name: Format
+      if: runner.os == 'Linux'
+      run: |
+        out=$(gofmt -l $(go list -f {{.Dir}} ./...))
+        if [[ -n $out ]]; then
+          echo "Go code is not formatted:"
+          gofmt -d $(go list -f {{.Dir}} ./...)
+          exit 1
+        fi
+
+    - name: Vet
+      run: go vet ./...
+
+    - name: Test
+      run: |
+        if [[ $RUNNER_OS == Linux ]]; then
+          go test -race ./...
+        else
+          go test ./...
+        fi
+
+  build:
+    needs: [ version, test ]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+        - { label: x64, goarch: amd64, arch: x86_64 }
+        - { label: arm64, goarch: arm64, arch: arm64 }
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PKG_VERSION: ${{ needs.version.outputs.pkg_version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: 'stable'
+        check-latest: true
+
+    # The committed THIRD_PARTY_LICENSES covers windows/amd64. Some modules
+    # keep per-architecture licence copies, so regenerate the notices for the
+    # architecture being built.
+    - name: Generate licence notices for windows/${{ matrix.goarch }}
+      run: TARGET_GOARCH=${{ matrix.goarch }} ./update_third_party_licenses.sh
+
+    # goopack runs the build step in googet.goospec, which builds googet.exe,
+    # then packs it with install.ps1 and the licence notices.
+    - name: Build googet.exe and the googet package
+      run: go run goopack/goopack.go -var:arch=${{ matrix.arch }} -output_dir=out googet.goospec
+
+    - name: Check the build
+      run: |
+        set -o pipefail
+        go version -m googet.exe | tee buildinfo.txt
+        grep -q "GOOS=windows" buildinfo.txt
+        grep -q "GOARCH=${{ matrix.goarch }}" buildinfo.txt
+        grep -q -- "-X main.version=$PKG_VERSION" buildinfo.txt
+        goo="out/googet.${{ matrix.arch }}.$PKG_VERSION.goo"
+        tar -tzf "$goo" | sort
+        spec=$(tar -xzOf "$goo" googet.pkgspec)
+        test "$(jq -r .Arch <<<"$spec")" = "${{ matrix.arch }}"
+        test "$(jq -r .Version <<<"$spec")" = "$PKG_VERSION"
+
+    - name: Stage release files
+      run: |
+        base="googet-$VERSION-windows-${{ matrix.label }}"
+        mkdir -p portable dist stage
+        cp googet.exe portable/
+        cp LICENSE portable/LICENSE.txt
+        cp -r THIRD_PARTY_LICENSES portable/
+        # Ship the bare executable only if nothing else has to go with it;
+        # otherwise zip the portable files so the licence notices stay with
+        # the binary.
+        if [[ $(find portable -type f | wc -l) -eq 1 ]]; then
+          cp portable/googet.exe "dist/$base.exe"
+        else
+          (cd portable && zip -q -r -X "../dist/$base.zip" .)
+        fi
+        cp out/*.goo dist/
+        cp googet.exe out/*.goo stage/
+        ls -l dist stage
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: release-${{ matrix.label }}
+        path: dist/*
+        if-no-files-found: error
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: stage-${{ matrix.label }}
+        path: stage/*
+        if-no-files-found: error
+
+  installer:
+    needs: [ version, build ]
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+        - { label: x64, arch: x86_64, inno_arch: x64os }
+        - { label: arm64, arch: arm64, inno_arch: arm64 }
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PKG_VERSION: ${{ needs.version.outputs.pkg_version }}
+      FILE_VERSION: ${{ needs.version.outputs.file_version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: stage-${{ matrix.label }}
+        path: stage
+
+    # googet-setup.iss needs Inno Setup 6.3 or later for the x64os
+    # architecture identifier.
+    - name: Find or install Inno Setup
+      run: |
+        $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+        $min = [version]'6.3.0'
+        if (-not (Test-Path $iscc) -or [version](Get-Item $iscc).VersionInfo.ProductVersion -lt $min) {
+          winget install --id JRSoftware.InnoSetup --exact --silent --scope machine --accept-source-agreements --accept-package-agreements --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { throw "winget install failed: $LASTEXITCODE" }
+        }
+        if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+        Write-Host "Inno Setup $((Get-Item $iscc).VersionInfo.ProductVersion)"
+        "ISCC=$iscc" >> $env:GITHUB_ENV
+
+    - name: Build installer
+      run: |
+        & $env:ISCC /Qp `
+          "/DAppVersion=$env:VERSION" `
+          "/DFileVersion=$env:FILE_VERSION" `
+          "/DArch=${{ matrix.inno_arch }}" `
+          "/DArchLabel=${{ matrix.label }}" `
+          "/DPkgFile=googet.${{ matrix.arch }}.$env:PKG_VERSION.goo" `
+          "/DStageDir=$env:GITHUB_WORKSPACE\stage" `
+          "/O$env:GITHUB_WORKSPACE\dist" `
+          installer\googet-setup.iss
+        if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+        Get-ChildItem dist
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: release-installer-${{ matrix.label }}
+        path: dist/*
+        if-no-files-found: error
+
+  # Runs each installer on a fresh runner of its architecture: the first run
+  # must install the googet package, the second must change nothing.
+  smoke-test:
+    needs: [ version, installer ]
+    strategy:
+      matrix:
+        include:
+        - { label: x64, runner: windows-latest }
+        - { label: arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PKG_VERSION: ${{ needs.version.outputs.pkg_version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: release-installer-${{ matrix.label }}
+        path: dist
+
+    - name: Install GooGet
+      run: |
+        $root = Join-Path $env:ProgramData 'GooGet'
+        if (Test-Path -LiteralPath $root) { throw "$root already exists on the runner" }
+        $setup = Join-Path $pwd "dist\googet-$env:VERSION-setup-${{ matrix.label }}.exe"
+        $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$pwd\setup1.log" -Wait -PassThru
+        Get-Content setup1.log -Tail 40
+        if ($p.ExitCode -ne 0) { throw "Setup exited with $($p.ExitCode)" }
+
+        foreach ($name in 'googet.exe', 'googet.conf', 'googet.db', 'LICENSE.txt', 'THIRD_PARTY_LICENSES', 'repos') {
+          if (-not (Test-Path -LiteralPath (Join-Path $root $name))) { throw "$name is missing from $root" }
+        }
+        if (Get-ChildItem -LiteralPath (Join-Path $root 'repos') -Force) { throw 'The repos folder is not empty' }
+        if (-not (Select-String -LiteralPath (Join-Path $root 'googet.conf') -SimpleMatch '#proxyserver:' -Quiet)) { throw 'googet.conf is not the commented default' }
+        if ([Environment]::GetEnvironmentVariable('GooGetRoot', 'Machine') -ne $root) { throw 'GooGetRoot is not set' }
+        if ([Environment]::GetEnvironmentVariable('Path', 'Machine') -notlike "*$root*") { throw "$root is not on the machine Path" }
+
+        $googet = Join-Path $root 'googet.exe'
+        $version = & $googet -version
+        Write-Host $version
+        if ($version -notlike "*$env:PKG_VERSION*") { throw "googet -version printed '$version'" }
+        $installed = (& $googet -root $root installed googet) -join "`n"
+        Write-Host $installed
+        if ($installed -notlike "*$env:PKG_VERSION*") { throw 'The googet package is not recorded as installed' }
+
+    - name: Run the installer again
+      run: |
+        $root = Join-Path $env:ProgramData 'GooGet'
+        $conf = Join-Path $root 'googet.conf'
+        Add-Content -LiteralPath $conf -Value 'cachelife: 10m'
+        $before = (Get-FileHash -LiteralPath $conf).Hash
+        $setup = Join-Path $pwd "dist\googet-$env:VERSION-setup-${{ matrix.label }}.exe"
+        $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$pwd\setup2.log" -Wait -PassThru
+        Get-Content setup2.log -Tail 20
+        if ($p.ExitCode -ne 0) { throw "Setup exited with $($p.ExitCode)" }
+        if (-not (Select-String -LiteralPath setup2.log -SimpleMatch 'already installed' -Quiet)) { throw 'Setup did not detect the existing install' }
+        if ((Get-FileHash -LiteralPath $conf).Hash -ne $before) { throw 'googet.conf was changed' }
+
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: smoke-test-logs-${{ matrix.label }}
+        path: |
+          setup*.log
+          C:\ProgramData\GooGet\googet.log
+        if-no-files-found: ignore
+
+  release:
+    needs: [ version, build, installer, smoke-test ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: release-*
+        merge-multiple: true
+        path: dist
+
+    - name: Publish release
+      run: |
+        cd dist
+        sha256sum -- * > SHA256SUMS
+        cat SHA256SUMS
+        tag="v$VERSION"
+        flags=()
+        if [[ $PRERELEASE == true ]]; then
+          flags+=(--prerelease)
+        fi
+        notes="GooGet $VERSION for Windows x64 and ARM64, built from $GITHUB_SHA.
+
+        - \`googet-$VERSION-windows-<arch>.zip\`: portable googet.exe with its licence notices.
+        - \`googet.<arch>.$VERSION@<release>.goo\`: the googet package, for \`googet install\`.
+        - \`googet-$VERSION-setup-<arch>.exe\`: installer that bootstraps the googet package on machines without googet. It changes nothing if googet is already installed.
+        - \`SHA256SUMS\`: SHA-256 checksums of the files above."
+        if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber -- *
+        else
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "GooGet $VERSION" --notes "$notes" "${flags[@]}" -- *
+        fi

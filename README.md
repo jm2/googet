@@ -27,6 +27,34 @@ over and run:
 googet -root 'c:/ProgramData/GooGet' install googet googet.x86_64.VERSION.goo
 ```
 
+To build the arm64 package, pass `-var:arch=arm64` to goopack, and regenerate
+the licence notices for that architecture first:
+
+```
+TARGET_GOARCH=arm64 ./update_third_party_licenses.sh
+go run goopack/goopack.go -var:arch=arm64 googet.goospec
+```
+
+## Release builds
+
+The Release workflow (`.github/workflows/release.yml`) runs when a `v*` tag is
+pushed, or when started by hand. The tag must match the version in
+`googet.goospec`; a version with a pre-release suffix, such as `3.5.0-rc1`, is
+published as a pre-release. After the tests pass on Linux and Windows, it
+publishes for x64 and ARM64:
+
+*   `googet-VERSION-windows-ARCH.zip`: the portable googet.exe with its licence
+    notices.
+*   `googet.ARCH.VERSION@RELEASE.goo`: the googet package.
+*   `googet-VERSION-setup-ARCH.exe`: an [Inno Setup](https://jrsoftware.org/isinfo.php)
+    installer, built from `installer/googet-setup.iss`. On a machine without
+    GooGet it installs the googet package with the bundled googet.exe, as on a
+    fresh machine above, which creates the root with its `repos` folder and a
+    commented `googet.conf`, and sets `GooGetRoot`, `Path` and the root's
+    permissions. It adds no repo, and changes nothing if GooGet is already
+    installed.
+*   `SHA256SUMS`: checksums of the files above.
+
 ## Conf file
 
 GooGet has the ability to use a conf file to change a few of the default settings.
