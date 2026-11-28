@@ -17,6 +17,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -27,6 +28,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/googet/v2/cli"
 	"github.com/google/googet/v2/client"
 	"github.com/google/googet/v2/googetdb"
 	"github.com/google/googet/v2/goolib"
@@ -34,6 +36,107 @@ import (
 	"github.com/google/logger"
 	"github.com/google/subcommands"
 )
+
+// logs receives everything the package logger writes, so tests can check what
+// Execute reported.
+var logs bytes.Buffer
+
+func TestMain(m *testing.M) {
+	logger.Init("GooGet", false, false, &logs)
+	os.Exit(m.Run())
+}
+
+func TestExecuteNotInstalled(t *testing.T) {
+	for _, tc := range []struct {
+		desc  string
+		state client.GooGetState
+		// corrupt lists packages whose InstalledPackages row holds invalid
+		// pkg_json, so FetchPkg fails for them.
+		corrupt  []string
+		args     []string
+		wantLogs []string
+	}{
+		{
+			desc:     "empty-db",
+			args:     []string{"A"},
+			wantLogs: []string{`Package "A" not installed, cannot verify.`},
+		},
+		{
+			desc: "other-package-installed",
+			state: client.GooGetState{
+				{PackageSpec: &goolib.PkgSpec{Name: "B", Arch: "noarch", Version: "1"}},
+			},
+			args:     []string{"A"},
+			wantLogs: []string{`Package "A" not installed, cannot verify.`},
+		},
+		{
+			desc: "multiple-not-installed",
+			args: []string{"A", "C"},
+			wantLogs: []string{
+				`Package "A" not installed, cannot verify.`,
+				`Package "C" not installed, cannot verify.`,
+			},
+		},
+		{
+			desc:    "lookup-error",
+			corrupt: []string{"A"},
+			args:    []string{"A", "C"},
+			wantLogs: []string{
+				`Unable to look up package "A": `,
+				`Package "C" not installed, cannot verify.`,
+			},
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			if err := settings.Initialize(t.TempDir(), false); err != nil {
+				t.Fatalf("settings.Initialize: %v", err)
+			}
+			db, err := googetdb.NewDB(settings.DBFile())
+			if err != nil {
+				t.Fatalf("googetdb.NewDB: %v", err)
+			}
+			if err := db.WriteStateToDB(tc.state); err != nil {
+				t.Fatalf("db.WriteStateToDB: %v", err)
+			}
+			db.Close()
+			if len(tc.corrupt) > 0 {
+				insertCorruptRows(t, settings.DBFile(), tc.corrupt)
+			}
+			logs.Reset()
+
+			cmd := &verifyCmd{}
+			fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+			cmd.SetFlags(fs)
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatalf("fs.Parse(%v): %v", tc.args, err)
+			}
+			if got := cmd.Execute(cli.WithPrivileged(t.Context()), fs); got != subcommands.ExitFailure {
+				t.Errorf("Execute(%v) = %v, want %v", tc.args, got, subcommands.ExitFailure)
+			}
+			for _, want := range tc.wantLogs {
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("Execute(%v) logs = %q, want them to contain %q", tc.args, logs.String(), want)
+				}
+			}
+		})
+	}
+}
+
+// insertCorruptRows adds an InstalledPackages row with invalid pkg_json for
+// each of names to the database in dbFile.
+func insertCorruptRows(t *testing.T, dbFile string, names []string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbFile)
+	if err != nil {
+		t.Fatalf("sql.Open(%q): %v", dbFile, err)
+	}
+	defer db.Close()
+	for _, name := range names {
+		if _, err := db.Exec(`INSERT INTO InstalledPackages (pkg_name, pkg_arch, pkg_ver, pkg_json) VALUES (?, 'noarch', '1', ?)`, name, []byte("not json")); err != nil {
+			t.Fatalf("inserting corrupt row for %q: %v", name, err)
+		}
+	}
+}
 
 func TestExecuteStopsAfterWaitDelayInterrupt(t *testing.T) {
 	if runtime.GOOS != "linux" {
@@ -49,9 +152,12 @@ func TestExecuteStopsAfterWaitDelayInterrupt(t *testing.T) {
 		return
 	}
 
-	var logBuf bytes.Buffer
-	logger.Init("GooGet", false, false, &logBuf)
-	settings.Initialize(t.TempDir(), false)
+	// TestMain has pointed the package logger at logs; the logger keeps its
+	// first Init.
+	logs.Reset()
+	if err := settings.Initialize(t.TempDir(), false); err != nil {
+		t.Fatalf("settings.Initialize: %v", err)
+	}
 	db, err := googetdb.NewDB(settings.DBFile())
 	if err != nil {
 		t.Fatal(err)
@@ -107,13 +213,13 @@ func TestExecuteStopsAfterWaitDelayInterrupt(t *testing.T) {
 	if err := fs.Parse([]string{"-reinstall", "foo"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := cmd.Execute(t.Context(), fs); got != subcommands.ExitFailure {
+	if got := cmd.Execute(cli.WithPrivileged(t.Context()), fs); got != subcommands.ExitFailure {
 		t.Errorf("Execute() = %v, want %v", got, subcommands.ExitFailure)
 	}
-	if strings.Contains(logBuf.String(), "Error running verify command") {
-		t.Errorf("verify.Command reported an error instead of post-exit success:\n%s", logBuf.String())
+	if strings.Contains(logs.String(), "Error running verify command") {
+		t.Errorf("verify.Command reported an error instead of post-exit success:\n%s", logs.String())
 	}
-	if strings.Contains(logBuf.String(), "reinstalling") {
-		t.Errorf("Execute() proceeded to reinstall after interrupt:\n%s", logBuf.String())
+	if strings.Contains(logs.String(), "reinstalling") {
+		t.Errorf("Execute() proceeded to reinstall after interrupt:\n%s", logs.String())
 	}
 }
