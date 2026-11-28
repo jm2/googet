@@ -205,7 +205,9 @@ function Set-GooGetEnvironment([string]$root) {
 }
 
 # Written to googet.conf on a new install. Every setting is commented out, so
-# googet uses its defaults until someone edits the file.
+# googet uses its defaults until someone edits the file. Keep the values shown
+# in sync with the defaults in settings/settings.go, client/stall.go and
+# goolib/goolib.go.
 $defaultConf = @'
 # GooGet configuration. Uncomment a setting to change its default.
 # See https://github.com/google/googet#conf-file for details.

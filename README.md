@@ -35,13 +35,18 @@ TARGET_GOARCH=arm64 ./update_third_party_licenses.sh
 go run goopack/goopack.go -var:arch=arm64 googet.goospec
 ```
 
+This replaces the committed amd64 notices in THIRD_PARTY_LICENSES; restore them
+with `git checkout -- THIRD_PARTY_LICENSES` before building the x86_64 package
+or committing.
+
 ## Release builds
 
 The Release workflow (`.github/workflows/release.yml`) runs when a `v*` tag is
-pushed, or when started by hand. The tag must match the version in
-`googet.goospec`; a version with a pre-release suffix, such as `3.5.0-rc1`, is
-published as a pre-release. After the tests pass on Linux and Windows, it
-publishes for x64 and ARM64:
+pushed, or when started by hand, in which case it creates the tag at the commit
+it ran on. The tag must match the version in `googet.goospec`, and an existing
+release is only updated from the commit its tag points to. A version with a
+pre-release suffix, such as `3.5.0-rc1`, is published as a pre-release. After
+the tests pass on Linux and Windows, it publishes for x64 and ARM64:
 
 *   `googet-VERSION-windows-ARCH.zip`: the portable googet.exe with its licence
     notices.

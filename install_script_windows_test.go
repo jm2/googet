@@ -1023,3 +1023,76 @@ func TestInstallScriptReadBackDetectsDifferences(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallScriptCreatesDefaultConf(t *testing.T) {
+	requireElevated(t)
+	root := filepath.Join(t.TempDir(), "GooGet")
+	if out, err := runInstallScript(t, root); err != nil {
+		t.Fatalf("install.ps1 failed: %v\n%s", err, out)
+	}
+
+	repos := filepath.Join(root, "repos")
+	if fi, err := os.Lstat(repos); err != nil || !fi.IsDir() {
+		t.Fatalf("install.ps1 didn't create the repos directory: Lstat(%q) = %v, %v", repos, fi, err)
+	}
+	if entries, err := os.ReadDir(repos); err != nil || len(entries) != 0 {
+		t.Errorf("repos directory entries = %v (error %v), want none", entries, err)
+	}
+
+	conf := filepath.Join(root, "googet.conf")
+	got, err := os.ReadFile(conf)
+	if err != nil {
+		t.Fatalf("install.ps1 didn't create googet.conf: %v", err)
+	}
+	for _, line := range strings.Split(string(got), "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			t.Errorf("googet.conf has the uncommented line %q, want every setting commented out", line)
+		}
+	}
+	if !strings.Contains(string(got), "#proxyserver:") {
+		t.Errorf("googet.conf = %q, want the commented default settings", got)
+	}
+
+	// Running the script again, as an upgrade does, keeps an edited
+	// googet.conf.
+	edited := append(got, "cachelife: 10m\r\n"...)
+	if err := os.WriteFile(conf, edited, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runInstallScript(t, root); err != nil {
+		t.Fatalf("install.ps1 failed on rerun: %v\n%s", err, out)
+	}
+	if after, err := os.ReadFile(conf); err != nil || !bytes.Equal(after, edited) {
+		t.Errorf("googet.conf after rerun = %q (error %v), want it unchanged: %q", after, err, edited)
+	}
+}
+
+func TestInstallScriptLeavesConfLinkUnchanged(t *testing.T) {
+	requireElevated(t)
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.conf")
+	if err := os.WriteFile(target, []byte("proxyserver: http://proxy.example.com:3128\r\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "GooGet")
+	if err := os.Mkdir(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "googet.conf")
+	makeSymlink(t, link, target)
+	before := ownerAndDACL(t, target)
+
+	if out, err := runInstallScript(t, root); err != nil {
+		t.Fatalf("install.ps1 failed: %v\n%s", err, out)
+	}
+
+	if !isReparsePoint(t, link) {
+		t.Errorf("install.ps1 replaced the googet.conf link %s", link)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "proxyserver: http://proxy.example.com:3128\r\n" {
+		t.Errorf("link target contents = %q (error %v), want them unchanged", got, err)
+	}
+	if after := ownerAndDACL(t, target); after != before {
+		t.Errorf("security descriptor of %s changed:\nbefore: %s\nafter:  %s", target, before, after)
+	}
+}

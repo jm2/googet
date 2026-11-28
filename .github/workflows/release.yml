@@ -18,8 +18,10 @@ on:
 permissions:
   contents: read
 
+# One release run at a time, so a tag push and a manual run can't race to
+# publish the same release.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -221,7 +223,7 @@ jobs:
           "/DFileVersion=$env:FILE_VERSION" `
           "/DArch=${{ matrix.inno_arch }}" `
           "/DArchLabel=${{ matrix.label }}" `
-          "/DPkgFile=googet.${{ matrix.arch }}.$env:PKG_VERSION.goo" `
+          "/DPkgFile=$((Get-Item stage\*.goo).Name)" `
           "/DStageDir=$env:GITHUB_WORKSPACE\stage" `
           "/O$env:GITHUB_WORKSPACE\dist" `
           installer\googet-setup.iss
@@ -251,29 +253,46 @@ jobs:
       run:
         shell: pwsh
     steps:
+    - name: Write smoke test helpers
+      run: |
+        @'
+        $root = Join-Path $env:ProgramData 'GooGet'
+        $conf = Join-Path $root 'googet.conf'
+        $googet = Join-Path $root 'googet.exe'
+        $setup = (Get-Item "dist\googet-$env:VERSION-setup-*.exe").FullName
+        # Runs the installer silently, shows the end of its log and fails on a
+        # non-zero exit code.
+        function Invoke-Setup([string]$log) {
+          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$pwd\$log" -Wait -PassThru
+          Get-Content -LiteralPath $log -Tail 40
+          if ($p.ExitCode -ne 0) { throw "Setup exited with $($p.ExitCode)" }
+        }
+        '@ | Set-Content -LiteralPath smoke.ps1
+
     - uses: actions/download-artifact@v4
       with:
         name: release-installer-${{ matrix.label }}
         path: dist
 
+    - uses: actions/download-artifact@v4
+      with:
+        name: release-${{ matrix.label }}
+        path: dist
+
     - name: Install GooGet
       run: |
-        $root = Join-Path $env:ProgramData 'GooGet'
+        . ./smoke.ps1
         if (Test-Path -LiteralPath $root) { throw "$root already exists on the runner" }
-        $setup = Join-Path $pwd "dist\googet-$env:VERSION-setup-${{ matrix.label }}.exe"
-        $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$pwd\setup1.log" -Wait -PassThru
-        Get-Content setup1.log -Tail 40
-        if ($p.ExitCode -ne 0) { throw "Setup exited with $($p.ExitCode)" }
+        Invoke-Setup setup1.log
 
         foreach ($name in 'googet.exe', 'googet.conf', 'googet.db', 'LICENSE.txt', 'THIRD_PARTY_LICENSES', 'repos') {
           if (-not (Test-Path -LiteralPath (Join-Path $root $name))) { throw "$name is missing from $root" }
         }
         if (Get-ChildItem -LiteralPath (Join-Path $root 'repos') -Force) { throw 'The repos folder is not empty' }
-        if (-not (Select-String -LiteralPath (Join-Path $root 'googet.conf') -SimpleMatch '#proxyserver:' -Quiet)) { throw 'googet.conf is not the commented default' }
+        if (-not (Select-String -LiteralPath $conf -SimpleMatch '#proxyserver:' -Quiet)) { throw 'googet.conf is not the commented default' }
         if ([Environment]::GetEnvironmentVariable('GooGetRoot', 'Machine') -ne $root) { throw 'GooGetRoot is not set' }
         if ([Environment]::GetEnvironmentVariable('Path', 'Machine') -notlike "*$root*") { throw "$root is not on the machine Path" }
 
-        $googet = Join-Path $root 'googet.exe'
         $version = & $googet -version
         Write-Host $version
         if ($version -notlike "*$env:PKG_VERSION*") { throw "googet -version printed '$version'" }
@@ -283,16 +302,22 @@ jobs:
 
     - name: Run the installer again
       run: |
-        $root = Join-Path $env:ProgramData 'GooGet'
-        $conf = Join-Path $root 'googet.conf'
+        . ./smoke.ps1
         Add-Content -LiteralPath $conf -Value 'cachelife: 10m'
         $before = (Get-FileHash -LiteralPath $conf).Hash
-        $setup = Join-Path $pwd "dist\googet-$env:VERSION-setup-${{ matrix.label }}.exe"
-        $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$pwd\setup2.log" -Wait -PassThru
-        Get-Content setup2.log -Tail 20
-        if ($p.ExitCode -ne 0) { throw "Setup exited with $($p.ExitCode)" }
+        Invoke-Setup setup2.log
         if (-not (Select-String -LiteralPath setup2.log -SimpleMatch 'already installed' -Quiet)) { throw 'Setup did not detect the existing install' }
         if ((Get-FileHash -LiteralPath $conf).Hash -ne $before) { throw 'googet.conf was changed' }
+
+    # Reinstalling runs the package's install.ps1 again, as an upgrade does.
+    - name: Reinstall the googet package
+      run: |
+        . ./smoke.ps1
+        $before = (Get-FileHash -LiteralPath $conf).Hash
+        $goo = (Get-Item dist\googet.*.goo).FullName
+        & $googet -root $root -noconfirm install -reinstall $goo
+        if ($LASTEXITCODE -ne 0) { throw "googet install -reinstall exited with $LASTEXITCODE" }
+        if ((Get-FileHash -LiteralPath $conf).Hash -ne $before) { throw 'Reinstalling changed googet.conf' }
 
     - uses: actions/upload-artifact@v4
       if: always()
@@ -338,6 +363,14 @@ jobs:
         - \`googet.<arch>.$VERSION@<release>.goo\`: the googet package, for \`googet install\`.
         - \`googet-$VERSION-setup-<arch>.exe\`: installer that bootstraps the googet package on machines without googet. It changes nothing if googet is already installed.
         - \`SHA256SUMS\`: SHA-256 checksums of the files above."
+        # Never replace the assets of a release whose tag points to another
+        # commit, as a manual run on a branch could.
+        if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha 2>/dev/null); then
+          if [[ $tag_sha != "$GITHUB_SHA" ]]; then
+            echo "$tag points to $tag_sha, not $GITHUB_SHA; not publishing" >&2
+            exit 1
+          fi
+        fi
         if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber -- *
         else
