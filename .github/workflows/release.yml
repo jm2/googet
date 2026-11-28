@@ -18,6 +18,8 @@ on:
 permissions:
   contents: read
 
+# Queue repeat runs for the same ref; runs for different refs build in
+# parallel, and the release job serializes publishing on its own.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false

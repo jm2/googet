@@ -166,6 +166,8 @@ function Set-GooGetRootPermissions([string]$root) {
   Assert-RegularDirectory $root
   Assert-RegularFileIfPresent $googetExe
 
+  # The release workflow's smoke test looks for this message to check that
+  # reinstalling the googet package ran this script.
   Write-Host "Setting permissions on $root."
   # icacls /setowner enables SeTakeOwnershipPrivilege/SeRestorePrivilege to
   # reassign ownership from another principal (.NET SetOwner does not); /L
