@@ -259,11 +259,11 @@ func EnumerateDeps(pi goolib.PackageInfo, db *googetdb.GooDB) (DepMap, []string,
 // All removes a package and all dependent packages, each as mode describes.
 // Packages with no dependent packages will be removed first.
 func All(ctx context.Context, pi goolib.PackageInfo, deps DepMap, mode Mode, downloader *client.Downloader, db *googetdb.GooDB) error {
-	if goolib.Interrupted() != nil {
-		return goolib.ErrInterrupted
-	}
 	if !mode.valid() {
 		return fmt.Errorf("invalid removal mode %v", mode)
+	}
+	if goolib.Interrupted() != nil {
+		return goolib.ErrInterrupted
 	}
 	// deps includes an entry for pi itself, but we don't need to iterate over it
 	// because pi is always uninstalled at the end.

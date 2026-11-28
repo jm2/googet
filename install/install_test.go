@@ -202,7 +202,9 @@ func putPayload(t *testing.T, dst string, files map[string][]byte) {
 // newDB returns a database in a fresh googet root.
 func newDB(t *testing.T) *googetdb.GooDB {
 	t.Helper()
-	settings.Initialize(t.TempDir(), false)
+	if err := settings.Initialize(t.TempDir(), false); err != nil {
+		t.Fatalf("settings.Initialize: %v", err)
+	}
 	db, err := googetdb.NewDB(settings.DBFile())
 	if err != nil {
 		t.Fatalf("googetdb.NewDB: %v", err)
@@ -521,7 +523,9 @@ func TestInstallPkgRollback(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			settings.Initialize(t.TempDir(), false)
+			if err := settings.Initialize(t.TempDir(), false); err != nil {
+				t.Fatalf("settings.Initialize: %v", err)
+			}
 			db, err := googetdb.NewDB(settings.DBFile())
 			if err != nil {
 				t.Fatalf("googetdb.NewDB: %v", err)
@@ -631,7 +635,9 @@ func TestInstallAddPkg(t *testing.T) {
 				// HKLM.
 				t.Skip("install scripts run only on Linux")
 			}
-			settings.Initialize(t.TempDir(), false)
+			if err := settings.Initialize(t.TempDir(), false); err != nil {
+				t.Fatalf("settings.Initialize: %v", err)
+			}
 			db, err := googetdb.NewDB(settings.DBFile())
 			if err != nil {
 				t.Fatalf("googetdb.NewDB: %v", err)
@@ -826,7 +832,9 @@ func TestReinstallRollback(t *testing.T) {
 		{desc: "installer fails", installer: "missing-installer", want: before},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			settings.Initialize(t.TempDir(), false)
+			if err := settings.Initialize(t.TempDir(), false); err != nil {
+				t.Fatalf("settings.Initialize: %v", err)
+			}
 			db, err := googetdb.NewDB(settings.DBFile())
 			if err != nil {
 				t.Fatalf("googetdb.NewDB: %v", err)
@@ -1430,7 +1438,9 @@ func TestFromRepo_SatisfiedByUninstalledProvider(t *testing.T) {
 }
 
 func TestListDeps_SatisfiedByProvider(t *testing.T) {
-	settings.Initialize(t.TempDir(), false)
+	if err := settings.Initialize(t.TempDir(), false); err != nil {
+		t.Fatalf("settings.Initialize: %v", err)
+	}
 	db, err := googetdb.NewDB(settings.DBFile())
 	if err != nil {
 		t.Fatalf("googetdb.NewDB: %v", err)
@@ -1492,7 +1502,9 @@ func TestListDeps_SelfDependency(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			settings.Initialize(t.TempDir(), false)
+			if err := settings.Initialize(t.TempDir(), false); err != nil {
+				t.Fatalf("settings.Initialize: %v", err)
+			}
 			db, err := googetdb.NewDB(settings.DBFile())
 			if err != nil {
 				t.Fatalf("googetdb.NewDB: %v", err)
@@ -1556,7 +1568,9 @@ func TestInstallDeps_SelfDependency(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			settings.Initialize(t.TempDir(), false)
+			if err := settings.Initialize(t.TempDir(), false); err != nil {
+				t.Fatalf("settings.Initialize: %v", err)
+			}
 			db, err := googetdb.NewDB(settings.DBFile())
 			if err != nil {
 				t.Fatalf("googetdb.NewDB: %v", err)
@@ -1639,7 +1653,9 @@ func TestListDeps_VersionRequirement(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			settings.Initialize(t.TempDir(), false)
+			if err := settings.Initialize(t.TempDir(), false); err != nil {
+				t.Fatalf("settings.Initialize: %v", err)
+			}
 			db, err := googetdb.NewDB(settings.DBFile())
 			if err != nil {
 				t.Fatalf("googetdb.NewDB: %v", err)
@@ -1905,41 +1921,6 @@ func TestDBOnlyRemove(t *testing.T) {
 	}
 }
 
-func TestFromDiskCompressed(t *testing.T) {
-	for _, format := range goolib.CompressionFormats() {
-		t.Run(format, func(t *testing.T) {
-			settings.Initialize(t.TempDir(), false)
-			db, err := googetdb.NewDB(settings.DBFile())
-			if err != nil {
-				t.Fatalf("googetdb.NewDB: %v", err)
-			}
-			defer db.Close()
-
-			src, dst, cache := t.TempDir(), t.TempDir(), t.TempDir()
-			ps := goolib.PkgSpec{Name: "zpkg", Version: "1.0.0@1", Arch: "noarch"}
-			rs := testutil.GenGooCompressed(t, src, dst, ps, format)
-			if err := FromDisk(filepath.Join(src, rs.Source), cache, false, false, false, db); err != nil {
-				t.Fatalf("FromDisk: %v", err)
-			}
-
-			got, err := os.ReadFile(filepath.Join(dst, ps.Name))
-			if err != nil {
-				t.Fatalf("installed file: %v", err)
-			}
-			if want := ps.String(); string(got) != want {
-				t.Errorf("installed file contents = %q, want %q", got, want)
-			}
-			state, err := db.FetchPkg(goolib.PackageInfo{Name: ps.Name, Arch: ps.Arch})
-			if err != nil {
-				t.Fatalf("FetchPkg: %v", err)
-			}
-			if state.PackageSpec == nil || state.PackageSpec.Version != ps.Version {
-				t.Errorf("database entry = %+v, want version %s", state.PackageSpec, ps.Version)
-			}
-		})
-	}
-}
-
 // A replaced package is removed as dbOnly says: with dbOnly only its database
 // entry goes, otherwise its uninstall command runs. A's uninstall script needs
 // the package, which is not cached and can't be downloaded.
@@ -1953,7 +1934,9 @@ func TestResolveReplacementsMode(t *testing.T) {
 		{"run uninstaller", false, remove.ErrPackageUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			settings.Initialize(t.TempDir(), false)
+			if err := settings.Initialize(t.TempDir(), false); err != nil {
+				t.Fatalf("settings.Initialize: %v", err)
+			}
 			var requests atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
@@ -2001,6 +1984,43 @@ func TestResolveReplacementsMode(t *testing.T) {
 			}
 			if gotRequests := requests.Load() > 0; gotRequests != !tc.dbOnly {
 				t.Errorf("download requested = %v, want %v", gotRequests, !tc.dbOnly)
+			}
+		})
+	}
+}
+
+func TestFromDiskCompressed(t *testing.T) {
+	for _, format := range goolib.CompressionFormats() {
+		t.Run(format, func(t *testing.T) {
+			if err := settings.Initialize(t.TempDir(), false); err != nil {
+				t.Fatalf("settings.Initialize: %v", err)
+			}
+			db, err := googetdb.NewDB(settings.DBFile())
+			if err != nil {
+				t.Fatalf("googetdb.NewDB: %v", err)
+			}
+			defer db.Close()
+
+			src, dst, cache := t.TempDir(), t.TempDir(), t.TempDir()
+			ps := goolib.PkgSpec{Name: "zpkg", Version: "1.0.0@1", Arch: "noarch"}
+			rs := testutil.GenGooCompressed(t, src, dst, ps, format)
+			if err := FromDisk(filepath.Join(src, rs.Source), cache, false, false, false, db); err != nil {
+				t.Fatalf("FromDisk: %v", err)
+			}
+
+			got, err := os.ReadFile(filepath.Join(dst, ps.Name))
+			if err != nil {
+				t.Fatalf("installed file: %v", err)
+			}
+			if want := ps.String(); string(got) != want {
+				t.Errorf("installed file contents = %q, want %q", got, want)
+			}
+			state, err := db.FetchPkg(goolib.PackageInfo{Name: ps.Name, Arch: ps.Arch})
+			if err != nil {
+				t.Fatalf("FetchPkg: %v", err)
+			}
+			if state.PackageSpec == nil || state.PackageSpec.Version != ps.Version {
+				t.Errorf("database entry = %+v, want version %s", state.PackageSpec, ps.Version)
 			}
 		})
 	}

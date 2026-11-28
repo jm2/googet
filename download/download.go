@@ -329,12 +329,6 @@ func download(r io.Reader, size int64, dst, chksum string) (err error) {
 	return nil
 }
 
-// ExtractDir returns the directory ExtractPkg extracts the package at src
-// into.
-func ExtractDir(src string) string {
-	return strings.TrimSuffix(src, filepath.Ext(src))
-}
-
 // errNotRegularFile is returned when a download destination exists but is not
 // a regular file, so it is left in place rather than replaced.
 var errNotRegularFile = errors.New("not a regular file")
@@ -368,6 +362,12 @@ func removeFile(dst string) error {
 		return err
 	}
 	return nil
+}
+
+// ExtractDir returns the directory ExtractPkg extracts the package at src
+// into.
+func ExtractDir(src string) string {
+	return strings.TrimSuffix(src, filepath.Ext(src))
 }
 
 // ExtractPkg takes a path to a package and extracts it to a directory based on the

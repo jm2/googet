@@ -22,6 +22,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/google/googet/v2/cli"
 	"github.com/google/googet/v2/client"
 	"github.com/google/googet/v2/googetdb"
 	"github.com/google/googet/v2/goolib"
@@ -609,7 +610,9 @@ func TestInstallStopsOnInterrupt(t *testing.T) {
 
 	var logBuf bytes.Buffer
 	logger.Init("GooGet", false, false, &logBuf)
-	settings.Initialize(t.TempDir(), false)
+	if err := settings.Initialize(t.TempDir(), false); err != nil {
+		t.Fatalf("settings.Initialize: %v", err)
+	}
 	if err := os.MkdirAll(settings.CacheDir(), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -632,7 +635,7 @@ func TestInstallStopsOnInterrupt(t *testing.T) {
 	if err := fs.Parse([]string{aGoo, bGoo}); err != nil {
 		t.Fatal(err)
 	}
-	if got := cmd.Execute(t.Context(), fs); got != subcommands.ExitFailure {
+	if got := cmd.Execute(cli.WithPrivileged(t.Context()), fs); got != subcommands.ExitFailure {
 		t.Errorf("Execute() = %v, want %v", got, subcommands.ExitFailure)
 	}
 	if strings.Contains(logBuf.String(), "B.noarch.1.0.0.goo") {
@@ -717,7 +720,9 @@ func TestFromRepoStopsAfterWaitDelayInterrupt(t *testing.T) {
 	const envKey = "GOOGET_FROMREPO_WAITDELAY_MODE"
 	if mode := os.Getenv(envKey); mode != "" {
 		logger.Init("GooGet", false, false, io.Discard)
-		settings.Initialize(t.TempDir(), false)
+		if err := settings.Initialize(t.TempDir(), false); err != nil {
+			t.Fatalf("settings.Initialize: %v", err)
+		}
 		db, err := googetdb.NewDB(settings.DBFile())
 		if err != nil {
 			t.Fatal(err)
@@ -822,7 +827,9 @@ func TestReinstallWrapsTimeout(t *testing.T) {
 		t.Skip("uses Linux shell script")
 	}
 	logger.Init("GooGet", false, false, io.Discard)
-	settings.Initialize(t.TempDir(), false)
+	if err := settings.Initialize(t.TempDir(), false); err != nil {
+		t.Fatalf("settings.Initialize: %v", err)
+	}
 	orig := goolib.Timeout
 	t.Cleanup(func() { goolib.Timeout = orig })
 	goolib.Timeout = 100 * time.Millisecond
