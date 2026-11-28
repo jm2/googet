@@ -18,10 +18,8 @@ on:
 permissions:
   contents: read
 
-# One release run at a time, so a tag push and a manual run can't race to
-# publish the same release.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -61,45 +59,10 @@ jobs:
           echo "prerelease=$prerelease"
         } >> "$GITHUB_OUTPUT"
 
-  # The same checks as go.yml, so a release is only built from a commit whose
-  # tests pass on Linux and Windows.
+  # The checks in go.yml, so a release is only built from a commit whose tests
+  # pass on Linux and Windows.
   test:
-    strategy:
-      matrix:
-        os: [ ubuntu-latest, windows-latest ]
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Set up Go
-      uses: actions/setup-go@v5
-      with:
-        go-version: 'stable'
-        check-latest: true
-
-    - name: Format
-      if: runner.os == 'Linux'
-      run: |
-        out=$(gofmt -l $(go list -f {{.Dir}} ./...))
-        if [[ -n $out ]]; then
-          echo "Go code is not formatted:"
-          gofmt -d $(go list -f {{.Dir}} ./...)
-          exit 1
-        fi
-
-    - name: Vet
-      run: go vet ./...
-
-    - name: Test
-      run: |
-        if [[ $RUNNER_OS == Linux ]]; then
-          go test -race ./...
-        else
-          go test ./...
-        fi
+    uses: ./.github/workflows/go.yml
 
   build:
     needs: [ version, test ]
@@ -259,7 +222,7 @@ jobs:
         $root = Join-Path $env:ProgramData 'GooGet'
         $conf = Join-Path $root 'googet.conf'
         $googet = Join-Path $root 'googet.exe'
-        $setup = (Get-Item "dist\googet-$env:VERSION-setup-*.exe").FullName
+        $setup = (Get-Item "dist\googet-$env:VERSION-setup-${{ matrix.label }}.exe").FullName
         # Runs the installer silently, shows the end of its log and fails on a
         # non-zero exit code.
         function Invoke-Setup([string]$log) {
@@ -315,8 +278,11 @@ jobs:
         . ./smoke.ps1
         $before = (Get-FileHash -LiteralPath $conf).Hash
         $goo = (Get-Item dist\googet.*.goo).FullName
-        & $googet -root $root -noconfirm install -reinstall $goo
+        $out = (& $googet -root $root -noconfirm install -reinstall $goo 2>&1 | Out-String)
+        Write-Host $out
         if ($LASTEXITCODE -ne 0) { throw "googet install -reinstall exited with $LASTEXITCODE" }
+        # install.ps1 prints this line, so it ran again.
+        if ($out -notlike "*Setting permissions on *") { throw 'Reinstalling did not run install.ps1' }
         if ((Get-FileHash -LiteralPath $conf).Hash -ne $before) { throw 'Reinstalling changed googet.conf' }
 
     - uses: actions/upload-artifact@v4
@@ -331,6 +297,11 @@ jobs:
   release:
     needs: [ version, build, installer, smoke-test ]
     runs-on: ubuntu-latest
+    # Publish one release at a time, so a tag push and a manual run can't race
+    # to publish the same release.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     env:
@@ -365,11 +336,16 @@ jobs:
         - \`SHA256SUMS\`: SHA-256 checksums of the files above."
         # Never replace the assets of a release whose tag points to another
         # commit, as a manual run on a branch could.
-        if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha 2>/dev/null); then
-          if [[ $tag_sha != "$GITHUB_SHA" ]]; then
-            echo "$tag points to $tag_sha, not $GITHUB_SHA; not publishing" >&2
-            exit 1
-          fi
+        # git ls-remote fails on any error and prints nothing for a missing
+        # tag; the peeled ^{} line, if any, is the commit of an annotated tag.
+        refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag" "refs/tags/$tag^{}")
+        tag_sha=$(awk -v t="refs/tags/$tag^{}" '$2 == t { print $1 }' <<<"$refs")
+        if [[ -z $tag_sha ]]; then
+          tag_sha=$(awk '{ print $1 }' <<<"$refs")
+        fi
+        if [[ -n $tag_sha && $tag_sha != "$GITHUB_SHA" ]]; then
+          echo "$tag points to $tag_sha, not $GITHUB_SHA; not publishing" >&2
+          exit 1
         fi
         if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber -- *

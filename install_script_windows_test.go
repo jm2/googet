@@ -1070,8 +1070,9 @@ func TestInstallScriptCreatesDefaultConf(t *testing.T) {
 func TestInstallScriptLeavesConfLinkUnchanged(t *testing.T) {
 	requireElevated(t)
 	dir := t.TempDir()
+	const contents = "proxyserver: http://proxy.example.com:3128\r\n"
 	target := filepath.Join(dir, "target.conf")
-	if err := os.WriteFile(target, []byte("proxyserver: http://proxy.example.com:3128\r\n"), 0644); err != nil {
+	if err := os.WriteFile(target, []byte(contents), 0644); err != nil {
 		t.Fatal(err)
 	}
 	root := filepath.Join(dir, "GooGet")
@@ -1089,7 +1090,7 @@ func TestInstallScriptLeavesConfLinkUnchanged(t *testing.T) {
 	if !isReparsePoint(t, link) {
 		t.Errorf("install.ps1 replaced the googet.conf link %s", link)
 	}
-	if got, err := os.ReadFile(target); err != nil || string(got) != "proxyserver: http://proxy.example.com:3128\r\n" {
+	if got, err := os.ReadFile(target); err != nil || string(got) != contents {
 		t.Errorf("link target contents = %q (error %v), want them unchanged", got, err)
 	}
 	if after := ownerAndDACL(t, target); after != before {
