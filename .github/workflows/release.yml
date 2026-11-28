@@ -289,13 +289,20 @@ jobs:
         if ($out -notlike "*Setting permissions on *") { throw 'Reinstalling did not run install.ps1' }
         if ((Get-FileHash -LiteralPath $conf).Hash -ne $before) { throw 'Reinstalling changed googet.conf' }
 
+    # upload-artifact only takes files under the workspace.
+    - name: Collect logs
+      if: always()
+      run: |
+        $log = Join-Path $env:ProgramData 'GooGet\googet.log'
+        if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination googet.log }
+
     - uses: actions/upload-artifact@v4
       if: always()
       with:
         name: smoke-test-logs-${{ matrix.label }}
         path: |
           setup*.log
-          C:\ProgramData\GooGet\googet.log
+          googet.log
         if-no-files-found: ignore
 
   release:
