@@ -98,7 +98,9 @@ jobs:
     # goopack runs the build step in googet.goospec, which builds googet.exe,
     # then packs it with install.ps1 and the licence notices.
     - name: Build googet.exe and the googet package
-      run: go run goopack/goopack.go -var:arch=${{ matrix.arch }} -output_dir=out googet.goospec
+      run: |
+        mkdir -p out
+        go run goopack/goopack.go -var:arch=${{ matrix.arch }} -output_dir=out googet.goospec
 
     - name: Check the build
       run: |
