@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/google/googet/v2/cli"
 	"github.com/google/googet/v2/googetdb"
@@ -60,18 +61,27 @@ var (
 	version string
 	// Optional function to handle flag parsing. If unset, we use flag.Parse.
 	flagParse func()
-
-	// rotateRename and rotateRemove are used by rotateLog so tests can
-	// simulate files that can't be moved or deleted, such as files locked
-	// on Windows.
-	rotateRename = os.Rename
-	rotateRemove = os.Remove
 	// isAdmin returns an error if the process lacks administrator rights. It
 	// is a variable so that tests can replace it.
 	isAdmin = system.IsAdmin
 	// obtainLock takes the googet lock file. It is a variable so that tests
 	// can replace it.
 	obtainLock = system.ObtainLock
+	// The other steps of run() are variables so that tests can record the
+	// order in which run() calls them.
+	prepareRoot    = system.PrepareRoot
+	checkEntries   = system.CheckEntries
+	loadConf       = settings.LoadConf
+	rotateLogFile  = rotateLog
+	createDB       = googetdb.CreateIfMissing
+	mkdirAll       = os.MkdirAll
+	executeCommand = func(ctx context.Context) int { return int(subcommands.DefaultCommander.Execute(ctx)) }
+
+	// rotateRename and rotateRemove are used by rotateLog so tests can
+	// simulate files that can't be moved or deleted, such as files locked
+	// on Windows.
+	rotateRename = os.Rename
+	rotateRemove = os.Remove
 )
 
 // logGeneration returns the name of rotated log generation n of logPath. The
@@ -142,7 +152,7 @@ func main() {
 }
 
 func run(ctx context.Context) int {
-	rootDir := flag.String("root", os.Getenv(envVar), "googet root directory")
+	rootDir := flag.String("root", os.Getenv(envVar), "googet root directory; on Windows, it must be on a volume that supports file permissions, and no part of its path may be a junction or symbolic link")
 	noConfirm := flag.Bool("noconfirm", false, "skip confirmation")
 	verbose := flag.Bool("verbose", false, "print info level logs to stdout")
 	systemLog := flag.Bool("system_log", true, "log to Linux Syslog or Windows Event Log")
@@ -192,10 +202,7 @@ func run(ctx context.Context) int {
 		logger.Errorf("The environment variable %q is not defined and no '-root' flag passed", envVar)
 		return 1
 	}
-	if err := settings.Initialize(*rootDir, !*noConfirm); err != nil {
-		logger.Errorf("Unable to initialize settings: %v", err)
-		return 1
-	}
+	settings.SetRoot(*rootDir, !*noConfirm)
 
 	initProgress := func() {
 		progressSet := false
@@ -218,6 +225,14 @@ func run(ctx context.Context) int {
 	canUnelevated := class == cli.UnelevatedRun && rootExists && googetdb.Exists(dbFile)
 	_, lockFree := cmd.(cli.LockFree)
 	runUnelevated := func() int {
+		// An unelevated run reads googet.conf first, as before, and never
+		// prepares or checks the root, takes the lock or writes anything. The
+		// privileged path reads googet.conf only after it has checked the
+		// files in the root.
+		if err := loadConf(); err != nil {
+			logger.Errorf("Unable to initialize settings: %v", err)
+			return 1
+		}
 		// No lock, no googet.log and no system log, which on Windows would
 		// register an event source under HKLM. Errors go to stderr; with
 		// -verbose, info logs go to stdout. The context isn't marked
@@ -226,7 +241,7 @@ func run(ctx context.Context) int {
 		logger.Init("GooGet", *verbose, false, io.Discard)
 		defer logger.Close()
 		initProgress()
-		return int(cmdr.Execute(ctx))
+		return executeCommand(ctx)
 	}
 	if canUnelevated && lockFree {
 		return runUnelevated()
@@ -242,12 +257,58 @@ func run(ctx context.Context) int {
 		logger.Errorf("Failed admin check: %v", err)
 		return 1
 	}
+	var rootReport system.RootReport
+	var lockReport, entryReport system.EntryReport
+	reportsLogged := false
+	logReports := func() {
+		if reportsLogged {
+			return
+		}
+		reportsLogged = true
+		if rootReport.Changed() {
+			logger.Warningf("Reset the permissions of the googet root %q: %s", *rootDir, rootReport.Summary())
+		}
+		for _, w := range rootReport.Warnings {
+			logger.Warning(w)
+		}
+		checked := lockReport.Merge(entryReport)
+		if checked.Changed() {
+			logger.Warningf("Removed or renamed entries in the googet root %q that failed permission, link or ownership checks: %s", *rootDir, checked.Summary())
+		}
+		for _, f := range checked.Failures {
+			logger.Error(f)
+		}
+	}
+	// Flush partial repair and entry reports on any early-return error path
+	// before logger.Init runs.
+	defer logReports()
+
 	// The root is created only after the admin check, so an unelevated run
-	// never creates it. It is created before the lock so that it gets this
-	// mode rather than the one obtainLock uses for the lock file's directory.
-	if err := os.MkdirAll(*rootDir, 0774); err != nil {
-		logger.Errorf("Unable to create root directory: %v", err)
+	// never creates it. It is created, or on Windows checked and repaired,
+	// before loadConf so that googet.conf isn't read from an unchecked or
+	// restricted-ACL root, and before the lock so that it gets its own mode
+	// or ACL rather than the ones obtainLock gives the lock file's directory.
+	var err error
+	rootReport, err = prepareRoot(*rootDir, rootSubdirs())
+	if err != nil {
+		logger.Errorf("Unable to prepare the googet root: %v", err)
 		return 1
+	}
+
+	// The lock file, the logs and googet.conf are checked before the lock is
+	// taken, because obtainLock reads the lock file, and lockfilemaxage from
+	// googet.conf. If googet.conf isn't trusted, it has been renamed, so the
+	// defaults apply, and the run fails once the failure is logged.
+	lockReport, err = checkEntries(*rootDir, lockEntryRules(), rootReport)
+	if err != nil {
+		logger.Errorf("Unable to check the files in the googet root: %v", err)
+		return 1
+	}
+	if !lockReport.Failed() {
+		if err := loadConf(); err != nil {
+			logger.Errorf("Unable to initialize settings: %v", err)
+			return 1
+		}
 	}
 	cleanup, err := obtainLock(settings.LockFile(), settings.LockFileMaxAge)
 	if err != nil {
@@ -258,9 +319,14 @@ func run(ctx context.Context) int {
 		defer cleanup()
 	}
 	ctx = cli.WithPrivileged(ctx)
+	entryReport, err = checkEntries(*rootDir, entryRules(), rootReport)
+	if err != nil {
+		logger.Errorf("Unable to check the files in the googet root: %v", err)
+		return 1
+	}
 
 	logFile := settings.LogFile()
-	rotateWarnings := rotateLog(logFile, logSize, logKeep)
+	rotateWarnings := rotateLogFile(logFile, logSize, logKeep)
 	lf, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0660)
 	if err != nil {
 		logger.Errorf("failed to open log file %q: %v", logFile, err)
@@ -269,25 +335,73 @@ func run(ctx context.Context) int {
 	defer lf.Close()
 	logger.Init("GooGet", *verbose, *systemLog, lf)
 	defer logger.Close()
+	// Log reports explicitly while lf and logger are still open; the earlier
+	// defer would run after LIFO defer logger.Close() and miss googet.log.
+	logReports()
 	for _, w := range rotateWarnings {
 		logger.Warningf("Log rotation: %v", w)
+	}
+	if lockReport.Failed() || entryReport.Failed() {
+		return 1
 	}
 
 	initProgress()
 
-	if err := googetdb.CreateIfMissing(dbFile); err != nil {
+	if err := createDB(dbFile); err != nil {
 		logger.Errorf("Unable to create initial db file; if db is not created, run again as admin: %v", err)
 		return 1
 	}
-	if err := os.MkdirAll(settings.CacheDir(), 0774); err != nil {
+	if err := mkdirAll(settings.CacheDir(), 0774); err != nil {
 		logger.Errorf("Unable to create cache directory: %v", err)
 		return 1
 	}
-	if err := os.MkdirAll(settings.RepoDir(), 0774); err != nil {
+	if err := mkdirAll(settings.RepoDir(), 0774); err != nil {
 		logger.Errorf("Unable to create repo directory: %v", err)
 		return 1
 	}
-	return int(cmdr.Execute(ctx))
+	return executeCommand(ctx)
+}
+
+// rootSubdirs returns the names of the directories in the root that
+// system.PrepareRoot checks.
+func rootSubdirs() []string {
+	return []string{"repos", "cache"}
+}
+
+// lockEntryRules are the rules for the files in the googet root that run()
+// checks before it takes the lock.
+func lockEntryRules() []system.EntryRule {
+	log := filepath.Base(settings.LogFile())
+	return []system.EntryRule{
+		{Pattern: filepath.Base(settings.LockFile()), Action: system.EntryRemove},
+		{Pattern: log, Action: system.EntryRemove},
+		// rotateLog renames the log to googet.log.old and keeps older
+		// generations as googet.log.old.2 through googet.log.old.<logKeep>.
+		{Pattern: log + ".old*", Action: system.EntryRemove},
+		{Pattern: filepath.Base(settings.ConfFile()), Action: system.EntryQuarantine},
+	}
+}
+
+// entryRules are the rules for the other files in the googet root, which
+// run() checks once it holds the lock.
+func entryRules() []system.EntryRule {
+	db := filepath.Base(settings.DBFile())
+	state := filepath.Base(settings.StateFile())
+	repos := filepath.Base(settings.RepoDir())
+	var rules []system.EntryRule
+	// SQLite replays its journal files, and googetdb.CreateIfMissing imports
+	// googet.state (or falls back to googet.state.bak) into a new database,
+	// so an administrator decides what to do with them.
+	for _, name := range []string{db, db + "-journal", db + "-wal", db + "-shm", state, state + ".bak"} {
+		rules = append(rules, system.EntryRule{Pattern: name, Action: system.EntryFail})
+	}
+	return append(rules,
+		system.EntryRule{Dir: repos, Pattern: "*.repo", Action: system.EntryQuarantine},
+		// googet only reads the *.repo files in repos.
+		system.EntryRule{Dir: repos, Pattern: "*", Action: system.EntryRemoveLink},
+		// googet downloads cached files again.
+		system.EntryRule{Dir: filepath.Base(settings.CacheDir()), Pattern: "*", Action: system.EntryRemove},
+	)
 }
 
 // isDir reports whether path exists and is a directory. Any error, including
