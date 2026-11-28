@@ -657,9 +657,13 @@ func TestExtractPkg(t *testing.T) {
 	trees := make(map[string]map[string]extractedFile)
 	for _, format := range goolib.CompressionFormats() {
 		t.Run(format, func(t *testing.T) {
-			dst, err := ExtractPkg(writePkg(t, format, files))
+			src := writePkg(t, format, files)
+			dst, err := ExtractPkg(src)
 			if err != nil {
 				t.Fatalf("error running ExtractPkg: %v", err)
+			}
+			if want := ExtractDir(src); dst != want {
+				t.Errorf("ExtractPkg(%q) extracted to %q, want ExtractDir's %q", src, dst, want)
 			}
 			got := readTree(t, dst)
 			gotBodies := make(map[string]string)
@@ -734,5 +738,22 @@ func TestExtractPkgNotCompressed(t *testing.T) {
 				t.Errorf("ExtractPkg extracted %v, want no files", got)
 			}
 		})
+	}
+}
+
+func TestExtractDir(t *testing.T) {
+	dir := filepath.Join("cache", "dir.d")
+	for _, tc := range []struct {
+		src, want string
+	}{
+		{filepath.Join(dir, "foo.noarch.1.0.0@1.goo"), filepath.Join(dir, "foo.noarch.1.0.0@1")},
+		{filepath.Join(dir, "test.pkg"), filepath.Join(dir, "test")},
+		// With no extension, the directory is the package path itself.
+		{filepath.Join(dir, "foo"), filepath.Join(dir, "foo")},
+		{"", ""},
+	} {
+		if got := ExtractDir(tc.src); got != tc.want {
+			t.Errorf("ExtractDir(%q) = %q, want %q", tc.src, got, tc.want)
+		}
 	}
 }

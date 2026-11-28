@@ -606,7 +606,7 @@ func TestInstallStopsOnInterrupt(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := remove.All(t.Context(), goolib.PackageInfo{Name: "P", Arch: "noarch"}, remove.DepMap{"P.noarch": nil}, false, nil, db); !errors.Is(err, goolib.ErrInterrupted) {
+		if err := remove.All(t.Context(), goolib.PackageInfo{Name: "P", Arch: "noarch"}, remove.DepMap{"P.noarch": nil}, remove.RunUninstaller, nil, db); !errors.Is(err, goolib.ErrInterrupted) {
 			t.Errorf("remove.All() after interrupt = %v, want %v", err, goolib.ErrInterrupted)
 		}
 		if _, err := os.Stat(pFile); err != nil {
