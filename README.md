@@ -54,10 +54,11 @@ the tests pass on Linux and Windows, it publishes for x64 and ARM64:
 *   `googet-VERSION-setup-ARCH.exe`: an [Inno Setup](https://jrsoftware.org/isinfo.php)
     installer, built from `installer/googet-setup.iss`. On a machine without
     GooGet it installs the googet package with the bundled googet.exe, as on a
-    fresh machine above, which creates the root with its `repos` folder and a
-    commented `googet.conf`, and sets `GooGetRoot`, `Path` and the root's
-    permissions. It adds no repo, and changes nothing if GooGet is already
-    installed.
+    fresh machine above. The package's install script, `package_install.ps1`,
+    runs `install.ps1` to set the root's permissions, `GooGetRoot` and `Path`,
+    then creates the root's `repos` folder and a commented `googet.conf` if
+    they don't exist. It adds no repo, and the installer changes nothing if
+    GooGet is already installed.
 *   `SHA256SUMS`: checksums of the files above.
 
 ## Conf file

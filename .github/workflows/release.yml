@@ -285,7 +285,8 @@ jobs:
         $out = (& $googet -root $root -noconfirm install -reinstall $goo 2>&1 | Out-String)
         Write-Host $out
         if ($LASTEXITCODE -ne 0) { throw "googet install -reinstall exited with $LASTEXITCODE" }
-        # install.ps1 prints this line, so it ran again.
+        # install.ps1, which package_install.ps1 runs, prints this line, so
+        # it ran again.
         if ($out -notlike "*Setting permissions on *") { throw 'Reinstalling did not run install.ps1' }
         if ((Get-FileHash -LiteralPath $conf).Hash -ne $before) { throw 'Reinstalling changed googet.conf' }
 

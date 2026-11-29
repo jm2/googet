@@ -1,4 +1,4 @@
-{{$version := "3.5.0-rc1@0" -}}
+{{$version := "3.5.0-rc2@0" -}}
 {{/* Pass -var:arch=arm64 to goopack to build the arm64 package; other archs fail to build. */ -}}
 {{$arch := "x86_64" -}}{{$goarch := "amd64" -}}
 {{if .arch}}{{$arch = .arch}}{{end -}}
@@ -16,9 +16,10 @@
     "LICENSE": "<ProgramData>/GooGet/LICENSE.txt"
   },
   "install": {
-    "path": "install.ps1"
+    "path": "package_install.ps1"
   },
   "releaseNotes": [
+    "3.5.0-rc2 - The install script now runs under PowerShell Constrained Language Mode; the repos folder and default googet.conf are created by package_install.ps1.",
     "3.5.0-rc1 - Release candidate for 3.5.0, with these changes as well as those listed under 3.5.0:",
     "       - Roll back a failed install's files, and kill installer process trees after installtimeout (default 4h).",
     "       - Windows: watch installers for inactivity and dialogs nobody can answer (inactivitytimeout, inactivitymode; default monitor).",
@@ -107,6 +108,7 @@
       "include": [
         "googet.exe",
         "install.ps1",
+        "package_install.ps1",
         "THIRD_PARTY_LICENSES/**",
         "LICENSE"
       ]
