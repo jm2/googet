@@ -72,9 +72,11 @@ func TestPackageInstallScriptCreatesDefaults(t *testing.T) {
 		if err := os.WriteFile(conf, edited, 0644); err != nil {
 			t.Fatal(err)
 		}
-		if out, err := runPackageInstallScript(t, r, root); err != nil {
+		out, err = runPackageInstallScript(t, r, root)
+		if err != nil {
 			t.Fatalf("package_install.ps1 failed on rerun: %v\n%s", err, out)
 		}
+		checkOutputContains(t, root, out, "GooGet root "+root+" is ready.")
 		if after, err := os.ReadFile(conf); err != nil || !bytes.Equal(after, edited) {
 			t.Errorf("googet.conf after rerun = %q (error %v), want it unchanged: %q", after, err, edited)
 		}
@@ -188,6 +190,9 @@ func TestPackageInstallScriptStopsWhenInstallFails(t *testing.T) {
 			t.Fatalf("package_install.ps1 succeeded for a junction root, want install.ps1's failure\n%s", out)
 		}
 		checkOutputContains(t, root, out, "not a regular directory")
+		if strings.Contains(out, "is ready.") {
+			t.Errorf("package_install.ps1 reported the root ready after install.ps1 failed:\n%s", out)
+		}
 		checkEmptyDir(t, target)
 	})
 }
