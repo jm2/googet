@@ -276,7 +276,8 @@ jobs:
         if (-not (Select-String -LiteralPath setup2.log -SimpleMatch 'already installed' -Quiet)) { throw 'Setup did not detect the existing install' }
         if ((Get-FileHash -LiteralPath $conf).Hash -ne $before) { throw 'googet.conf was changed' }
 
-    # Reinstalling runs the package's install.ps1 again, as an upgrade does.
+    # Reinstalling runs the package's install script, package_install.ps1,
+    # again, as an upgrade does.
     - name: Reinstall the googet package
       run: |
         . ./smoke.ps1
@@ -285,9 +286,9 @@ jobs:
         $out = (& $googet -root $root -noconfirm install -reinstall $goo 2>&1 | Out-String)
         Write-Host $out
         if ($LASTEXITCODE -ne 0) { throw "googet install -reinstall exited with $LASTEXITCODE" }
-        # install.ps1, which package_install.ps1 runs, prints this line, so
-        # it ran again.
-        if ($out -notlike "*Setting permissions on *") { throw 'Reinstalling did not run install.ps1' }
+        # package_install.ps1 prints this line once install.ps1 and the
+        # defaults succeed, so it ran again.
+        if ($out -notlike "*GooGet root $root is ready.*") { throw 'Reinstalling did not run package_install.ps1' }
         if ((Get-FileHash -LiteralPath $conf).Hash -ne $before) { throw 'Reinstalling changed googet.conf' }
 
     # upload-artifact only takes files under the workspace.

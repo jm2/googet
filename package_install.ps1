@@ -73,7 +73,8 @@ function Test-DirectoryEntry([string]$dir, [string]$name) {
 }
 
 # Creates the repos folder and googet.conf in $root unless an entry of that
-# name already exists. They inherit the root's permissions.
+# name already exists. They inherit the root's permissions. $root is the
+# -GooGetRoot value install.ps1 accepted, which it requires to be canonical.
 function Initialize-GooGetRootContents([string]$root) {
   if (-not (Test-DirectoryEntry $root 'repos')) {
     $repos = Join-Path $root 'repos'
@@ -91,8 +92,7 @@ function Initialize-GooGetRootContents([string]$root) {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-  # install.ps1 exits with 1 if it fails, and otherwise leaves the exit code
-  # of its last icacls run, which it has already checked.
+  # install.ps1 exits with a non-zero code if it fails.
   $global:LASTEXITCODE = 0
   & (Join-Path $PSScriptRoot 'install.ps1') -GooGetRoot $GooGetRoot -SkipEnvironment:$SkipEnvironment
   if ($LASTEXITCODE -ne 0) {
@@ -100,6 +100,9 @@ if ($MyInvocation.InvocationName -ne '.') {
   }
   try {
     Initialize-GooGetRootContents $GooGetRoot
+    # The release workflow's smoke test looks for this line to check that
+    # reinstalling the googet package ran this script.
+    Write-Host "GooGet root $GooGetRoot is ready."
   } catch {
     # Written line by line, as install.ps1 does, because Windows PowerShell
     # wraps formatted errors, which splits long words.

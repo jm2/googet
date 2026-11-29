@@ -36,10 +36,15 @@ func TestPackageInstallScriptCreatesDefaults(t *testing.T) {
 	requireElevated(t)
 	forEachRunner(t, smokeKinds, func(t *testing.T, r scriptRunner) {
 		root := filepath.Join(t.TempDir(), "GooGet")
-		if out, err := runPackageInstallScript(t, r, root); err != nil {
+		g := guardMachineEnvironment(t)
+		out, err := runPackageInstallScript(t, r, root)
+		if err != nil {
 			t.Fatalf("package_install.ps1 failed: %v\n%s", err, out)
 		}
+		checkOutputContains(t, root, out, "GooGet root "+root+" is ready.")
 		checkCanonicalRoot(t, root)
+		// -SkipEnvironment reaches install.ps1.
+		g.unchanged(t)
 
 		repos := filepath.Join(root, "repos")
 		if fi, err := os.Lstat(repos); err != nil || !fi.IsDir() || isReparsePoint(t, repos) {
@@ -89,7 +94,7 @@ func TestPackageInstallScriptLeavesConfLinkUnchanged(t *testing.T) {
 		// Set up the root first, so that its entries are trusted, then add
 		// the link to googet.conf.
 		root := filepath.Join(dir, "GooGet")
-		if out, err := r.invoke(t, nil, installScriptPath(t), "-GooGetRoot", root, "-SkipEnvironment"); err != nil {
+		if out, err := runInstallScript(t, r, root); err != nil {
 			t.Fatalf("install.ps1 failed: %v\n%s", err, out)
 		}
 		link := filepath.Join(root, "googet.conf")
@@ -109,6 +114,62 @@ func TestPackageInstallScriptLeavesConfLinkUnchanged(t *testing.T) {
 		if after := ownerAndDACL(t, target); after != before {
 			t.Errorf("security descriptor of %s changed:\nbefore: %s\nafter:  %s", target, before, after)
 		}
+	})
+}
+
+// A dangling link at googet.conf or repos counts as an existing entry, so it
+// is left in place rather than followed or replaced.
+func TestPackageInstallScriptLeavesDanglingLinks(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, smokeKinds, func(t *testing.T, r scriptRunner) {
+		dir := t.TempDir()
+		root := filepath.Join(dir, "GooGet")
+		if out, err := runInstallScript(t, r, root); err != nil {
+			t.Fatalf("install.ps1 failed: %v\n%s", err, out)
+		}
+		confTarget := filepath.Join(dir, "missing.conf")
+		reposTarget := filepath.Join(dir, "missing-repos")
+		conf := filepath.Join(root, "googet.conf")
+		repos := filepath.Join(root, "repos")
+		makeSymlink(t, conf, confTarget)
+		if err := os.Mkdir(reposTarget, 0755); err != nil {
+			t.Fatal(err)
+		}
+		makeJunction(t, repos, reposTarget)
+		if err := os.Remove(reposTarget); err != nil {
+			t.Fatal(err)
+		}
+
+		if out, err := runPackageInstallScript(t, r, root); err != nil {
+			t.Fatalf("package_install.ps1 failed: %v\n%s", err, out)
+		}
+
+		for _, link := range []string{conf, repos} {
+			if !isReparsePoint(t, link) {
+				t.Errorf("package_install.ps1 replaced the dangling link %s", link)
+			}
+		}
+		for _, target := range []string{confTarget, reposTarget} {
+			if _, err := os.Lstat(target); !os.IsNotExist(err) {
+				t.Errorf("package_install.ps1 created %s through a dangling link (Lstat error: %v)", target, err)
+			}
+		}
+	})
+}
+
+// package_install.ps1 passes -SkipEnvironment, or its absence, on to
+// install.ps1.
+func TestPackageInstallScriptEnvironment(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, smokeKinds, func(t *testing.T, r scriptRunner) {
+		root := filepath.Join(t.TempDir(), "GooGet")
+		args, g := environmentArgs(t)
+		out, err := r.invoke(t, nil, packageInstallScriptPath(t), append([]string{"-GooGetRoot", root}, args...)...)
+		checkNoLanguageError(t, out)
+		if err != nil {
+			t.Fatalf("package_install.ps1 failed: %v\n%s", err, out)
+		}
+		g.installedFor(t, root)
 	})
 }
 
