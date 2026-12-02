@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -430,6 +431,236 @@ func TestInstallScriptLanguageGuard(t *testing.T) {
 	})
 }
 
+// denyGuardScript parses the script at $Path and prints a line starting with
+// VIOLATION for each way in which the repair of the root breaks these rules:
+//
+//   - No string is /T, so that no icacls.exe call changes a whole tree.
+//   - Exactly one string is /deny. The statement that holds it is the first
+//     statement of the body of a try statement, which is the last statement
+//     of its block, sets $succeeded only in its last statement,
+//     $succeeded = $true, and has a finally block that calls
+//     Remove-GooGetRootDeny and no catch clause.
+//
+// It then prints POINT and the offset of each statement in that body, where
+// the Windows tests inject failures. It needs FullLanguage.
+const denyGuardScript = `param([string]$Path)
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+foreach ($e in $errors) {
+  Write-Output ('VIOLATION line ' + $e.Extent.StartLineNumber + ': parse error: ' + $e.Message)
+}
+$strings = @($ast.FindAll({ param($n)
+  ($n -is [System.Management.Automation.Language.StringConstantExpressionAst]) -or
+  ($n -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) }, $true))
+foreach ($s in $strings) {
+  if ($s.Value -match '^/t$') {
+    Write-Output ('VIOLATION line ' + $s.Extent.StartLineNumber + ': icacls option ' + $s.Value)
+  }
+}
+$denies = @($strings | Where-Object { $_.Value -ceq '/deny' })
+if ($denies.Count -ne 1) {
+  Write-Output ('VIOLATION: ' + $denies.Count + ' /deny strings, want 1')
+} else {
+  # The statement that holds the command that the string is an argument of.
+  $statement = $denies[0]
+  while (($null -ne $statement) -and -not ($statement -is [System.Management.Automation.Language.CommandAst])) {
+    $statement = $statement.Parent
+  }
+  while (($null -ne $statement.Parent) -and -not ($statement.Parent -is [System.Management.Automation.Language.StatementBlockAst])) {
+    $statement = $statement.Parent
+  }
+  $where = 'VIOLATION line ' + $statement.Extent.StartLineNumber + ': '
+  $body = $statement.Parent
+  $try = $null
+  if ($null -ne $body) {
+    $try = $body.Parent
+  }
+  if (-not ($try -is [System.Management.Automation.Language.TryStatementAst]) -or -not [object]::ReferenceEquals($try.Body, $body)) {
+    Write-Output ($where + 'the /deny call is not in the body of a try statement')
+  } elseif (-not [object]::ReferenceEquals($body.Statements[0], $statement)) {
+    Write-Output ($where + 'the /deny call is not the first statement of the try body')
+  } elseif ($null -eq $try.Finally) {
+    Write-Output ($where + 'the try statement has no finally block')
+  } elseif ($try.CatchClauses.Count -ne 0) {
+    Write-Output ($where + 'the try statement has a catch clause')
+  } elseif ($try.Finally.Extent.Text -notmatch 'Remove-GooGetRootDeny') {
+    Write-Output ($where + 'the finally block does not call Remove-GooGetRootDeny')
+  } elseif ($body.Statements[$body.Statements.Count - 1].Extent.Text -cne '$succeeded = $true') {
+    Write-Output ($where + 'the try body does not end with $succeeded = $true')
+  } elseif (@($body.Statements | Where-Object { $_.Extent.Text -match '^\$succeeded\s*=' }).Count -ne 1) {
+    Write-Output ($where + 'the try body sets $succeeded more than once')
+  } elseif (-not ($try.Parent -is [System.Management.Automation.Language.StatementBlockAst]) -or
+      -not [object]::ReferenceEquals($try.Parent.Statements[$try.Parent.Statements.Count - 1], $try)) {
+    Write-Output ($where + 'statements follow the try statement')
+  } else {
+    foreach ($s in $body.Statements) {
+      Write-Output ('POINT ' + $s.Extent.StartOffset)
+    }
+  }
+}
+Write-Output 'GUARD COMPLETED'
+`
+
+// denyGuard runs denyGuardScript on script in r, which must be a FullLanguage
+// runner, and returns the violations and failure injection points it
+// reports.
+func denyGuard(t *testing.T, r scriptRunner, script string) (violations []string, points []int) {
+	t.Helper()
+	guard := filepath.Join(t.TempDir(), "deny_guard.ps1")
+	if err := os.WriteFile(guard, []byte(denyGuardScript), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.invoke(t, nil, guard, "-Path", script)
+	if err != nil || !strings.Contains(out, "GUARD COMPLETED") {
+		t.Fatalf("deny guard on %s failed: %v\n%s", script, err, out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "VIOLATION") {
+			violations = append(violations, line)
+		} else if rest, ok := strings.CutPrefix(line, "POINT "); ok {
+			p, err := strconv.Atoi(rest)
+			if err != nil {
+				t.Fatalf("unexpected line %q in:\n%s", line, out)
+			}
+			points = append(points, p)
+		}
+	}
+	return violations, points
+}
+
+// failureInjectionMutants returns, for each statement of the try body that
+// denyGuardScript checks, a copy of install.ps1 that throws "INJECTED FAILURE
+// <n>" right before that statement, where n counts from 1. r must be a
+// FullLanguage runner.
+func failureInjectionMutants(t *testing.T, r scriptRunner) []string {
+	t.Helper()
+	script := installScriptPath(t)
+	src, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The parser reports offsets in characters, which are bytes in ASCII.
+	for i, b := range src {
+		if b >= 0x80 {
+			t.Fatalf("install.ps1 has a byte that is not ASCII at offset %d", i)
+		}
+	}
+	violations, points := denyGuard(t, r, script)
+	if len(violations) != 0 || len(points) == 0 {
+		t.Fatalf("deny guard on install.ps1: violations %q, %d points", violations, len(points))
+	}
+	dir := t.TempDir()
+	var mutants []string
+	for i, p := range points {
+		if p <= 0 || p >= len(src) {
+			t.Fatalf("injection point %d is outside install.ps1", p)
+		}
+		mutant := filepath.Join(dir, fmt.Sprintf("install%d.ps1", i+1))
+		code := string(src[:p]) + fmt.Sprintf("throw 'INJECTED FAILURE %d'; ", i+1) + string(src[p:])
+		if err := os.WriteFile(mutant, []byte(code), 0644); err != nil {
+			t.Fatal(err)
+		}
+		mutants = append(mutants, mutant)
+	}
+	return mutants
+}
+
+func TestInstallScriptDenyGuard(t *testing.T) {
+	forEachRunner(t, []runnerKind{fullCommand}, func(t *testing.T, r scriptRunner) {
+		script := installScriptPath(t)
+		violations, points := denyGuard(t, r, script)
+		if len(violations) != 0 {
+			t.Errorf("install.ps1 breaks the rules for the deny entry:\n%s", strings.Join(violations, "\n"))
+		}
+		if len(points) < 4 {
+			t.Errorf("deny guard found %d statements in the try body, want at least 4", len(points))
+		}
+
+		original, err := os.ReadFile(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Windows checkouts use CRLF while the mutant patterns below use LF.
+		src := strings.ReplaceAll(string(original), "\r\n", "\n")
+		denyLine := "      Invoke-GooGetIcacls $root @('/deny', \"*${everyoneSid}:(DE,WDAC,WO,WD,AD,WEA,WA)\")\n"
+		succeededLine := "      $succeeded = $true\n"
+		keepLine := "    $keepDeny = Test-GooGetEveryoneDeny (Get-GooGetRootSddl $root)\n"
+		// Each mutant replaces old with new, in order.
+		for _, m := range []struct {
+			name     string
+			old, new []string
+		}{
+			{name: "RecursiveOption", old: []string{succeededLine}, new: []string{succeededLine + "      Invoke-GooGetIcacls $root @('/reset', '/T')\n"}},
+			{name: "SecondDeny", old: []string{keepLine}, new: []string{keepLine + "    Invoke-GooGetIcacls $root @('/deny', 'x')\n"}},
+			{name: "DenyBeforeTry", old: []string{denyLine, keepLine}, new: []string{"", keepLine + denyLine}},
+			{name: "SucceededEarly", old: []string{denyLine}, new: []string{denyLine + succeededLine}},
+			{name: "Catch", old: []string{"    } finally {\n      # The deny entry"}, new: []string{"    } catch {\n      # The deny entry"}},
+			{name: "StatementAfterTry", old: []string{"        Remove-GooGetRootDeny $root $keepDeny\n      }\n    }\n"}, new: []string{"        Remove-GooGetRootDeny $root $keepDeny\n      }\n    }\n    Assert-RegularDirectory $root\n"}},
+		} {
+			t.Run(m.name, func(t *testing.T) {
+				mutated := src
+				for i, old := range m.old {
+					if n := strings.Count(mutated, old); n != 1 {
+						t.Fatalf("precondition: install.ps1 has %d copies of %q, want 1", n, old)
+					}
+					mutated = strings.Replace(mutated, old, m.new[i], 1)
+				}
+				mutant := filepath.Join(t.TempDir(), "install.ps1")
+				if err := os.WriteFile(mutant, []byte(mutated), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if violations, _ := denyGuard(t, r, mutant); len(violations) == 0 {
+					t.Errorf("deny guard found nothing in mutant %s", m.name)
+				}
+			})
+		}
+	})
+}
+
+func TestInstallScriptEveryoneDeny(t *testing.T) {
+	var cases []evalCase
+	for _, tc := range []struct{ name, sddl, want string }{
+		{name: "None", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;WD)", want: "False"},
+		{name: "OtherTrustee", sddl: "O:BAD:P(D;OICI;0x116;;;BU)(A;OICI;FA;;;BA)", want: "False"},
+		{name: "Alias", sddl: "O:BAD:P(D;OICI;0x116;;;WD)(A;OICI;FA;;;BA)", want: "True"},
+		{name: "SID", sddl: "O:BAD:P(A;OICI;FA;;;BA)(D;;0x2;;;S-1-1-0)", want: "True"},
+		{name: "Object", sddl: "O:BAD:P(A;OICI;FA;;;BA)(OD;;0x2;bf967aba-0de6-11d0-a285-00aa003049e2;;WD)", want: "True"},
+		{name: "Unparsable", sddl: "O:BAD:P(XD;;0x2;;;WD;(Exists x))", want: "True"},
+	} {
+		cases = append(cases, evalCase{name: tc.name, expr: "Test-GooGetEveryoneDeny " + psQuote(tc.sddl), want: tc.want})
+	}
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptSddlRights(t *testing.T) {
+	var cases []evalCase
+	for _, tc := range []struct{ rights, want string }{
+		{rights: "FA", want: "2032127"},
+		{rights: "FRFX", want: "1179817"},
+		{rights: "0x1200a9", want: "1179817"},
+		{rights: "0X1200A9", want: "1179817"},
+		{rights: "0x80000000", want: "2147483648"},
+		{rights: "0xffffffff", want: "4294967295"},
+		{rights: "GRGX", want: "2684354560"},
+		{rights: "GAGWRCSDWDWO", want: "1343160320"},
+		{rights: "CCDCLCSWRPWPDTLOCR", want: "511"},
+		{rights: "fa", want: "NULL"},
+		{rights: "KA", want: "NULL"},
+		{rights: "FAX", want: "NULL"},
+		{rights: "0x1g", want: "NULL"},
+		{rights: "0x123456789", want: "NULL"},
+		{rights: "1179817", want: "NULL"},
+		{rights: "", want: "NULL"},
+	} {
+		expr := fmt.Sprintf("& { $m = ConvertFrom-GooGetSddlRights %s; if ($null -eq $m) { 'NULL' } else { $m } }", psQuote(tc.rights))
+		cases = append(cases, evalCase{name: "Rights" + tc.rights, expr: expr, want: tc.want})
+	}
+	checkEvalCases(t, cases)
+}
+
 // psChar returns a PowerShell expression that concatenates parts, which are
 // strings or runes. Runes are written as [char] casts so that they do not
 // appear on a command line.
@@ -622,8 +853,12 @@ func TestInstallScriptSDDLParser(t *testing.T) {
 		{name: "GroupSegment", sddl: "O:BAG:SYD:PAI" + canonical},
 		{name: "GroupAndSACL", sddl: "O:BAG:BAD:PAI" + canonical + "S:AI"},
 		{name: "OwnerAsSID", sddl: "O:S-1-5-32-544G:S-1-5-21-1-2-3-513D:P" + canonical},
+		{name: "SystemOwner", sddl: "O:SYD:P" + canonical},
+		{name: "TrustedInstallerOwner", sddl: "O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464D:P" + canonical},
+		{name: "FlagsReordered", sddl: "O:BAD:P(A;CIOI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"},
+		{name: "Duplicate", sddl: "O:BAD:P" + canonical + "(A;OICI;FA;;;BA)"},
+		{name: "ExtraReadEntry", sddl: "O:BAD:P" + canonical + "(A;OICI;0x1200a9;;;WD)"},
 		{name: "UsersOwnerBeforeAdministratorsGroup", sddl: "O:BUG:BAD:P" + canonical, want: "owner is BU"},
-		{name: "SystemOwner", sddl: "O:SYD:P" + canonical, want: "owner is SY"},
 		{name: "DomainAccountOwner", sddl: "O:S-1-5-21-1-2-3-500D:P" + canonical, want: "owner is S-1-5-21-1-2-3-500"},
 		{name: "NoOwner", sddl: "D:P" + canonical, want: "owner is missing"},
 		{name: "Empty", sddl: "", want: "owner is missing"},
@@ -632,20 +867,121 @@ func TestInstallScriptSDDLParser(t *testing.T) {
 		{name: "ProtectedNullDACL", sddl: "O:BAD:PNO_ACCESS_CONTROL", want: "DACL is NULL"},
 		{name: "NotProtected", sddl: "O:BAD:" + canonical, want: "DACL is not protected"},
 		{name: "NotProtectedAutoInherited", sddl: "O:BAD:AI" + canonical, want: "DACL is not protected"},
-		{name: "EmptyDACL", sddl: "O:BAD:P", want: "DACL has 0 entries"},
-		{name: "ExtraEntry", sddl: "O:BAD:P" + canonical + "(A;OICI;0x1200a9;;;WD)", want: "DACL has 4 entries"},
-		{name: "MissingEntry", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)", want: "DACL has 2 entries"},
-		{name: "DuplicateInsteadOfUsers", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)", want: "duplicate entry (A;OICI;FA;;;BA)"},
-		{name: "Inherited", sddl: "O:BAD:P(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)", want: "unexpected entry for BA: (A;OICIID;FA;;;BA)"},
-		{name: "ObjectEntry", sddl: "O:BAD:P(OA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)", want: "unexpected entry for BA: (OA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;BA)"},
-		{name: "UsersModify", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)", want: "unexpected entry for BU: (A;OICI;0x1301bf;;;BU)"},
-		{name: "UsersDeny", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(D;OICI;0x1200a9;;;BU)", want: "unexpected entry for BU: (D;OICI;0x1200a9;;;BU)"},
-		{name: "DomainSIDInsteadOfUsers", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-513)", want: "unexpected entry for S-1-5-21-1-2-3-513: (A;OICI;0x1200a9;;;S-1-5-21-1-2-3-513)"},
+		{name: "EmptyDACL", sddl: "O:BAD:P", want: "entry (A;OICI;FA;;;BA) is missing"},
+		{name: "MissingEntry", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)", want: "entry (A;OICI;0x1200a9;;;BU) is missing"},
+		{name: "ExtraWriteEntry", sddl: "O:BAD:P" + canonical + "(A;OICI;0x1301bf;;;WD)", want: "entry for WD allows more than reading: (A;OICI;0x1301bf;;;WD)"},
+		{name: "Inherited", sddl: "O:BAD:P(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)", want: "entry has flags other than OI, CI, NP and IO: (A;OICIID;FA;;;BA)"},
+		{name: "ObjectEntry", sddl: "O:BAD:P(OA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)", want: "entry is not an allow entry: (OA;OICI;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;BA)"},
+		{name: "UsersModify", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)", want: "entry for BU allows more than reading: (A;OICI;0x1301bf;;;BU)"},
+		{name: "UsersDeny", sddl: "O:BAD:P" + canonical + "(D;OICI;0x1200a9;;;BU)", want: "entry is not an allow entry: (D;OICI;0x1200a9;;;BU)"},
+		{name: "CreatorOwner", sddl: "O:BAD:P" + canonical + "(A;OICIIO;0x1200a9;;;CO)", want: "entry for CO does not belong on the root: (A;OICIIO;0x1200a9;;;CO)"},
+		{name: "UnknownRights", sddl: "O:BAD:P" + canonical + "(A;OICI;KA;;;WD)", want: "cannot parse the rights of (A;OICI;KA;;;WD)"},
+		{name: "DomainSIDInsteadOfUsers", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-513)", want: "entry (A;OICI;0x1200a9;;;BU) is missing"},
 		{name: "ConditionalEntry", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(XA;OICI;0x1200a9;;;BU;(Exists x))", want: "cannot parse ", prefix: true},
 		{name: "Garbage", sddl: "garbage", want: "cannot parse garbage"},
 		{name: "LowerCaseOwner", sddl: "O:baD:P" + canonical, want: "cannot parse ", prefix: true},
 	} {
 		cases = append(cases, evalCase{name: tc.name, expr: "Get-GooGetSddlProblem " + psQuote(tc.sddl), want: tc.want, prefix: tc.prefix})
+	}
+	checkEvalCases(t, cases)
+}
+
+// trustCasesFile is the decision table that install.ps1 shares with the Go
+// checks of the googet root.
+const trustCasesFile = "testdata/root_trust_cases.txt"
+
+// trustCase is one row of trustCasesFile.
+type trustCase struct {
+	line                       int
+	scope, kind, verdict, sddl string
+}
+
+func (c trustCase) String() string {
+	return fmt.Sprintf("%s line %d: %s %s %s", trustCasesFile, c.line, c.scope, c.kind, c.sddl)
+}
+
+// readTrustCases returns the rows of trustCasesFile.
+func readTrustCases(t *testing.T) []trustCase {
+	t.Helper()
+	data, err := os.ReadFile(trustCasesFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []trustCase
+	for i, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 4 {
+			t.Fatalf("%s line %d: got %d fields, want 4", trustCasesFile, i+1, len(fields))
+		}
+		c := trustCase{line: i + 1, scope: fields[0], kind: fields[1], verdict: fields[2], sddl: fields[3]}
+		if !slices.Contains([]string{"root", "entry"}, c.scope) || !slices.Contains([]string{"dir", "file", "link", "hardlink"}, c.kind) ||
+			!slices.Contains([]string{"trusted", "repair-owner", "repair-dacl", "refuse"}, c.verdict) {
+			t.Fatalf("%s: unknown scope, kind or verdict", c)
+		}
+		cases = append(cases, c)
+	}
+	if len(cases) == 0 {
+		t.Fatalf("%s has no cases", trustCasesFile)
+	}
+	return cases
+}
+
+// TestInstallScriptTrustTable checks that install.ps1 reaches the verdict of
+// every row of trustCasesFile from the row's descriptor and kind. The Windows
+// tests check the rows whose descriptors can be set on files too.
+func TestInstallScriptTrustTable(t *testing.T) {
+	var cases []evalCase
+	for _, c := range readTrustCases(t) {
+		cases = append(cases, evalCase{
+			name: c.String(),
+			expr: fmt.Sprintf("Get-GooGetTrustVerdict %s %s %s", psQuote(c.scope), psQuote(c.kind), psQuote(c.sddl)),
+			want: c.verdict,
+		})
+	}
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptRepairedACEs(t *testing.T) {
+	canonical := strings.Join(canonicalRootACEs, "")
+	var cases []evalCase
+	for _, tc := range []struct{ name, sddl, want string }{
+		{name: "Canonical", sddl: "O:BAD:P" + canonical, want: canonical},
+		{name: "NullDACL", sddl: "O:BAD:NO_ACCESS_CONTROL", want: canonical},
+		{name: "NoDACL", sddl: "O:BA", want: canonical},
+		{name: "Unparsable", sddl: "garbage", want: canonical},
+		{name: "ReadOnlyKept", sddl: "O:BUD:P(A;OICI;FA;;;BU)(A;OICI;FR;;;S-1-5-21-1-2-3-500)(A;OICI;0x1200a9;;;WD)", want: canonical + "(A;OICI;0x120089;;;S-1-5-21-1-2-3-500)(A;OICI;0x1200a9;;;WD)"},
+		{name: "InheritedReadOnlyKept", sddl: "O:BAD:AI(A;OICIID;0x1200a9;;;WD)(A;OICIIOID;GA;;;CO)(A;CIID;0x116;;;BU)", want: canonical + "(A;OICI;0x1200a9;;;WD)"},
+		{name: "CanonicalDuplicatesDropped", sddl: "O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)(A;OICI;0x1200a9;;;S-1-5-32-545)", want: canonical},
+		{name: "InheritOnlyGenericRead", sddl: "O:BAD:P(A;OICIIO;GRGX;;;WD)", want: canonical + "(A;OICIIO;0xa0000000;;;WD)"},
+		{name: "GenericReadNotInheritOnly", sddl: "O:BAD:P(A;OICI;GR;;;WD)", want: canonical},
+		{name: "NotInheritableLosesNoPropagate", sddl: "O:BAD:P(A;NP;0x1200a9;;;WD)", want: canonical + "(A;;0x1200a9;;;WD)"},
+		{name: "InheritOnlyNotInheritableDropped", sddl: "O:BAD:P(A;IO;0x1200a9;;;WD)", want: canonical},
+		{name: "CanonicalTrusteesReadOnlyDropped", sddl: "O:BAD:P(A;;0x1200a9;;;BA)(A;;0x1200a9;;;SY)(A;OICIIOID;0x1200a9;;;BU)(A;;FA;;;BU)", want: canonical},
+		{name: "TrustedInstallerReadOnlyKept", sddl: "O:BAD:P(A;;0x1200a9;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)(A;;FA;;;BU)", want: canonical + "(A;;0x1200a9;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)"},
+		{name: "DroppedEntries", sddl: "O:BAD:P(D;;0x2;;;WD)(A;OICI;0x1301bf;;;AU)(A;OICI;0x1200a9;;;OW)(A;OICI;0;;;WD)(A;OICI;KA;;;WD)", want: canonical},
+		{name: "Deduplicated", sddl: "O:BAD:P(A;OICI;FR;;;WD)(A;CIOI;0x120089;;;S-1-1-0)", want: canonical + "(A;OICI;0x120089;;;WD)"},
+	} {
+		cases = append(cases, evalCase{name: tc.name, expr: "(Get-GooGetRepairedAces " + psQuote(tc.sddl) + ") -join ''", want: tc.want})
+	}
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptRemovedACEWarnings(t *testing.T) {
+	var cases []evalCase
+	for _, tc := range []struct{ name, sddl, kept, want string }{
+		{name: "None", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;WD)", kept: "(A;OICI;0x1200a9;;;WD)", want: ""},
+		{name: "CoveredByCanonical", sddl: "O:BAD:P(A;;0x1200a9;;;BU)(A;OICI;FR;;;BU)(A;OICIIO;GRGX;;;BU)", kept: "(A;OICI;0x1200a9;;;BU)", want: ""},
+		{name: "WriteEntry", sddl: "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)", want: "Warning: removing the access entry (A;OICI;0x1301bf;;;BU) for BU from C:\\x."},
+		{name: "WriteNotCoveredByCanonical", sddl: "O:BAD:P(A;OICI;0x1301bf;;;BU)", kept: "(A;OICI;0x1200a9;;;BU)", want: "Warning: removing the access entry (A;OICI;0x1301bf;;;BU) for BU from C:\\x."},
+		{name: "DenyEntry", sddl: "O:BAD:P(D;;0x2;;;WD)", want: "Warning: removing the access entry (D;;0x2;;;WD) for WD from C:\\x."},
+		{name: "InheritedAndTrustedSkipped", sddl: "O:BAD:AI(A;CIID;0x116;;;BU)(A;OICI;0x1200a9;;;BA)(D;;FA;;;SY)", want: ""},
+	} {
+		expr := fmt.Sprintf("(Write-GooGetRemovedAceWarnings 'C:\\x' %s @(%s) 6>&1) -join '|'", psQuote(tc.sddl), psQuote(tc.kept))
+		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want, prefix: tc.want != ""})
 	}
 	checkEvalCases(t, cases)
 }

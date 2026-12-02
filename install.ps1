@@ -1,8 +1,14 @@
 # Sets the owner and permissions of the GooGet root, then adds it to the
 # machine GooGetRoot and Path environment variables.
 #
-# The owner is Administrators and the DACL is protected and holds exactly the
-# entries in $rootAccess (canonicalRootACEs in install_script_test.go). Only
+# The root is trusted if its owner is Administrators, SYSTEM or
+# TrustedInstaller and its DACL is protected, holds the entries in
+# $rootAccess (canonicalRootACEs in install_script_test.go) and gives no one
+# else more than read access; see Get-GooGetRootDaclProblem. A repair sets
+# an untrusted owner to Administrators and replaces an untrusted DACL with
+# the canonical entries and the earlier ones that give at most read access.
+# The direct entries of the root and of its repos and cache directories are
+# then checked and repaired too; see Invoke-GooGetEntryCheck. Only
 # well-known SIDs are used because account names are localized.
 #
 # The script must run under PowerShell Constrained Language Mode, so it uses
@@ -25,6 +31,7 @@ $icacls = "$env:SystemRoot\System32\icacls.exe"
 $administratorsSid = 'S-1-5-32-544'
 $systemSid = 'S-1-5-18'
 $usersSid = 'S-1-5-32-545'
+$everyoneSid = 'S-1-1-0'
 
 # Rights are icacls simple rights; $sddlRights maps them to their SDDL form.
 $rootAccess = @(
@@ -46,6 +53,7 @@ function ConvertTo-GooGetAces($access) {
 
 $canonicalGrants = @(ConvertTo-GooGetGrants $rootAccess)
 $canonicalAces = @(ConvertTo-GooGetAces $rootAccess)
+$canonicalSids = @($rootAccess | ForEach-Object { $_.Sid })
 
 # The entries of the directory that holds the file for icacls /restore: those
 # of the root for Administrators and SYSTEM.
@@ -60,6 +68,12 @@ $aclDirectoryPrefix = 'GooGetAcl'
 # FILE_ATTRIBUTE_DIRECTORY and FILE_ATTRIBUTE_REPARSE_POINT.
 $directoryAttribute = 0x10
 $reparsePointAttribute = 0x400
+
+$fsutil = "$env:SystemRoot\System32\fsutil.exe"
+
+# The subdirectories of the root whose direct entries Repair-GooGetEntries
+# checks, as well as those of the root.
+$entrySubdirectories = @('repos', 'cache')
 
 $reservedNamePattern = '^(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3]|CONIN\$|CONOUT\$) *(\..*)?$'
 
@@ -215,10 +229,273 @@ function Get-AceTrustee([string]$ace) {
   return @(($ace -replace '^\(|\)$', '') -split ';')[5]
 }
 
+# The trust rule below is the one that googet itself applies, and
+# testdata/root_trust_cases.txt pins its decisions; see
+# Get-GooGetTrustVerdict.
+
+# Trusted owners, which may also hold any access: Administrators, SYSTEM and
+# TrustedInstaller.
+$trustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+$trustedSids = @($administratorsSid, $systemSid, $trustedInstallerSid)
+
+# The SID aliases that the trust rule needs to tell apart.
+$sidAliases = @{
+  BA = $administratorsSid; SY = $systemSid; BU = $usersSid; WD = $everyoneSid
+  AU = 'S-1-5-11'; CO = 'S-1-3-0'; CG = 'S-1-3-1'; OW = 'S-1-3-4'
+}
+
+# Returns the SID that the trustee field $sid of an SDDL string names, if it
+# is one of $sidAliases, or $sid.
+function ConvertTo-GooGetSid([string]$sid) {
+  if (($sid -cmatch '^[A-Z]{2}$') -and ($null -ne $sidAliases[$sid])) {
+    return $sidAliases[$sid]
+  }
+  return $sid
+}
+
+# The access masks of the SDDL rights aliases. GENERIC_READ is written in
+# decimal so that it is not read as a negative 32-bit number.
+$sddlRightMasks = @{
+  FA = 0x1f01ff; FR = 0x120089; FW = 0x120116; FX = 0x1200a0
+  GA = 0x10000000; GR = 2147483648; GW = 0x40000000; GX = 0x20000000
+  RC = 0x20000; SD = 0x10000; WD = 0x40000; WO = 0x80000
+  CC = 0x1; DC = 0x2; LC = 0x4; SW = 0x8; RP = 0x10; WP = 0x20; DT = 0x40; LO = 0x80; CR = 0x100
+}
+
+$hexDigits = @{
+  '0' = 0; '1' = 1; '2' = 2; '3' = 3; '4' = 4; '5' = 5; '6' = 6; '7' = 7
+  '8' = 8; '9' = 9; 'a' = 10; 'b' = 11; 'c' = 12; 'd' = 13; 'e' = 14; 'f' = 15
+}
+
+# Returns the access mask of the rights field of an SDDL access control
+# entry, which is a hexadecimal number or a list of aliases, or $null if it
+# is neither.
+function ConvertFrom-GooGetSddlRights([string]$rights) {
+  if ($rights -match '^0x([0-9a-f]{1,8})$') {
+    $mask = 0L
+    foreach ($digit in @($Matches[1] -split '' | Where-Object { $_ -ne '' })) {
+      $mask = $mask * 16 + $hexDigits[$digit]
+    }
+    return $mask
+  }
+  if ($rights -cnotmatch '^(?:[A-Z]{2})+$') {
+    return $null
+  }
+  $mask = 0L
+  foreach ($alias in @($rights -csplit '(..)' | Where-Object { $_ -ne '' })) {
+    if ($null -eq $sddlRightMasks[$alias]) {
+      return $null
+    }
+    $mask = $mask -bor $sddlRightMasks[$alias]
+  }
+  return $mask
+}
+
+# Returns the type, flags, access mask and SID of the SDDL access control
+# entry $ace, with the SID converted by ConvertTo-GooGetSid. The mask is $null
+# if the rights cannot be parsed.
+function ConvertFrom-GooGetAce([string]$ace) {
+  $fields = @(($ace -replace '^\(|\)$', '') -split ';')
+  return @{
+    Type = $fields[0]
+    Flags = @($fields[1] -csplit '(..)' | Where-Object { $_ -ne '' })
+    Mask = ConvertFrom-GooGetSddlRights $fields[2]
+    Trustee = $fields[5]
+    Sid = ConvertTo-GooGetSid $fields[5]
+  }
+}
+
+# Returns whether the entries $a and $b, returned by ConvertFrom-GooGetAce,
+# are of the same type and give the same SID the same access with the same
+# flags.
+function Test-GooGetSameAce($a, $b) {
+  return ($a.Type -ceq $b.Type) -and ($a.Sid -ceq $b.Sid) -and ($null -ne $a.Mask) -and ($a.Mask -eq $b.Mask) -and
+      ((@($a.Flags | Sort-Object) -join '') -ceq (@($b.Flags | Sort-Object) -join ''))
+}
+
+# Returns whether the allow entry $ace, returned by ConvertFrom-GooGetAce,
+# gives at most read access: read, list, traverse and synchronize, which on
+# an inherit-only entry may also be GENERIC_READ and GENERIC_EXECUTE.
+function Test-GooGetReadOnlyAce($ace) {
+  $allowed = 0x1200a9
+  if ($ace.Flags -ccontains 'IO') {
+    $allowed = $allowed -bor $sddlRightMasks['GR'] -bor $sddlRightMasks['GX']
+  }
+  return ($null -ne $ace.Mask) -and (($ace.Mask -band (-bnot $allowed)) -eq 0)
+}
+
+# Returns whether the entry $ace, returned by ConvertFrom-GooGetAce, is kept
+# by $kept: either the same entry or a read-only allow entry covered by an
+# unrestricted inheritable allow entry in $kept for the same SID that grants
+# at least read and execute.
+function Test-GooGetAceCovered($ace, $kept) {
+  if (Test-GooGetSameAce $ace $kept) {
+    return $true
+  }
+  return ($ace.Type -ceq 'A') -and ($kept.Type -ceq 'A') -and
+      ($ace.Sid -ceq $kept.Sid) -and ($ace.Mask -ne 0) -and (Test-GooGetReadOnlyAce $ace) -and
+      ($kept.Flags -ccontains 'OI') -and ($kept.Flags -ccontains 'CI') -and
+      ($kept.Flags -cnotcontains 'NP') -and ($kept.Flags -cnotcontains 'IO') -and
+      ($null -ne $kept.Mask) -and (($kept.Mask -band 0x1200a9) -eq 0x1200a9)
+}
+
+$canonicalAceInfos = @(foreach ($ace in $canonicalAces) { ConvertFrom-GooGetAce $ace })
+
+# Returns an empty string if the owner of $parsed, returned by
+# ConvertFrom-GooGetSddl, is trusted, or a description of the problem.
+function Get-GooGetOwnerProblem($parsed) {
+  if (-not $parsed.Owner) {
+    return 'owner is missing'
+  }
+  if ($trustedSids -cnotcontains (ConvertTo-GooGetSid $parsed.Owner)) {
+    return "owner is $($parsed.Owner)"
+  }
+  return ''
+}
+
+# Returns a description of the problem if the DACL of $parsed, returned by
+# ConvertFrom-GooGetSddl, is missing or NULL, or an empty string.
+function Get-GooGetMissingDaclProblem($parsed) {
+  if ($null -eq $parsed.Flags) {
+    return 'DACL is missing'
+  }
+  if ($parsed.Flags -cmatch 'NO_ACCESS_CONTROL') {
+    return 'DACL is NULL'
+  }
+  return ''
+}
+
+# Returns an empty string if the DACL of $parsed, the root's descriptor as
+# returned by ConvertFrom-GooGetSddl, is trusted, or a description of the
+# first problem. It is trusted if it is protected, holds the canonical
+# entries, and holds only allow entries with no flags other than OI, CI, NP
+# and IO, none of them for a SID in S-1-3 (such as CREATOR OWNER), and none
+# that gives a SID other than the trusted ones more than read access.
+function Get-GooGetRootDaclProblem($parsed) {
+  $problem = Get-GooGetMissingDaclProblem $parsed
+  if ($problem) {
+    return $problem
+  }
+  if ($parsed.Flags -cnotmatch 'P') {
+    return 'DACL is not protected'
+  }
+  $infos = @(foreach ($text in $parsed.Aces) { ConvertFrom-GooGetAce $text })
+  for ($i = 0; $i -lt $infos.Count; $i++) {
+    $ace = $infos[$i]
+    $text = $parsed.Aces[$i]
+    if ($null -eq $ace.Mask) {
+      return "cannot parse the rights of $text"
+    }
+    if ($ace.Type -cne 'A') {
+      return "entry is not an allow entry: $text"
+    }
+    if (@($ace.Flags | Where-Object { @('OI', 'CI', 'NP', 'IO') -cnotcontains $_ }).Count -ne 0) {
+      return "entry has flags other than OI, CI, NP and IO: $text"
+    }
+    if ($ace.Sid -clike 'S-1-3-*') {
+      return "entry for $($ace.Trustee) does not belong on the root: $text"
+    }
+    if (($trustedSids -cnotcontains $ace.Sid) -and -not (Test-GooGetReadOnlyAce $ace)) {
+      return "entry for $($ace.Trustee) allows more than reading: $text"
+    }
+  }
+  for ($c = 0; $c -lt $canonicalAces.Count; $c++) {
+    $found = $false
+    foreach ($ace in $infos) {
+      $found = $found -or (Test-GooGetSameAce $ace $canonicalAceInfos[$c])
+    }
+    if (-not $found) {
+      return "entry $($canonicalAces[$c]) is missing"
+    }
+  }
+  return ''
+}
+
+# Returns an empty string if the DACL of $parsed, the descriptor of an entry
+# in the root as returned by ConvertFrom-GooGetSddl, is trusted, or a
+# description of the first problem. It is trusted unless an allow entry
+# gives a SID other than the trusted ones more than read access. An
+# inherit-only entry counts only on a directory, $isDirectory, and never for
+# CREATOR OWNER or CREATOR GROUP, and an entry for OWNER RIGHTS counts as one
+# for the owner if the owner is trusted.
+function Get-GooGetEntryDaclProblem($parsed, $isDirectory) {
+  $problem = Get-GooGetMissingDaclProblem $parsed
+  if ($problem) {
+    return $problem
+  }
+  $ownerTrusted = -not (Get-GooGetOwnerProblem $parsed)
+  foreach ($text in $parsed.Aces) {
+    $ace = ConvertFrom-GooGetAce $text
+    if (@('D', 'OD', 'XD') -ccontains $ace.Type) {
+      continue
+    }
+    if (($ace.Flags -ccontains 'IO') -and ((-not $isDirectory) -or (@('S-1-3-0', 'S-1-3-1') -ccontains $ace.Sid))) {
+      continue
+    }
+    if (Test-GooGetReadOnlyAce $ace) {
+      continue
+    }
+    if (($trustedSids -ccontains $ace.Sid) -or (($ace.Sid -ceq 'S-1-3-4') -and $ownerTrusted)) {
+      continue
+    }
+    if ($null -eq $ace.Mask) {
+      return "cannot parse the rights of $text"
+    }
+    return "entry for $($ace.Trustee) allows more than reading: $text"
+  }
+  return ''
+}
+
+# Returns the owner and DACL problems of the descriptor $sddl of the root, or
+# of an entry in it if $scope is entry, each as a description or an empty
+# string. $isDirectory is whether an entry is a directory. A descriptor that
+# cannot be parsed has both problems.
+function Get-GooGetSddlProblems([string]$sddl, [string]$scope, $isDirectory) {
+  $parsed = ConvertFrom-GooGetSddl $sddl
+  if ($null -eq $parsed) {
+    return @{ Owner = "cannot parse $sddl"; Dacl = "cannot parse $sddl" }
+  }
+  if ($scope -ceq 'entry') {
+    $dacl = Get-GooGetEntryDaclProblem $parsed $isDirectory
+  } else {
+    $dacl = Get-GooGetRootDaclProblem $parsed
+  }
+  return @{ Owner = Get-GooGetOwnerProblem $parsed; Dacl = $dacl }
+}
+
+# Returns the decision of the trust rule for the root (scope root) or an
+# entry in it (scope entry) of kind dir, file, link or hardlink whose
+# descriptor is $sddl: trusted, repair-owner, repair-dacl or refuse. Owner
+# problems come first. testdata/root_trust_cases.txt lists the decisions
+# that the tests check.
+function Get-GooGetTrustVerdict([string]$scope, [string]$kind, [string]$sddl) {
+  if ((@('link', 'hardlink') -ccontains $kind) -or (($scope -ceq 'root') -and ($kind -cne 'dir'))) {
+    return 'refuse'
+  }
+  $problems = Get-GooGetSddlProblems $sddl $scope ($kind -ceq 'dir')
+  if ($problems.Owner) {
+    return 'repair-owner'
+  }
+  if ($problems.Dacl) {
+    return 'repair-dacl'
+  }
+  return 'trusted'
+}
+
+# Returns an empty string if $sddl, the descriptor of the root, is trusted,
+# or a description of the first problem otherwise.
+function Get-GooGetSddlProblem([string]$sddl) {
+  $problems = Get-GooGetSddlProblems $sddl 'root' $true
+  if ($problems.Owner) {
+    return $problems.Owner
+  }
+  return $problems.Dacl
+}
+
 # Returns an empty string if $sddl has the owner Administrators and a
-# protected DACL with exactly the entries $expected, which are the canonical
-# ones by default, or a description of the first difference otherwise.
-function Get-GooGetSddlProblem([string]$sddl, [string[]]$expected = $canonicalAces) {
+# protected DACL with exactly the entries $expected, or a description of the
+# first difference otherwise.
+function Get-GooGetExactSddlProblem([string]$sddl, [string[]]$expected) {
   $parsed = ConvertFrom-GooGetSddl $sddl
   if ($null -eq $parsed) {
     return "cannot parse $sddl"
@@ -229,11 +506,9 @@ function Get-GooGetSddlProblem([string]$sddl, [string[]]$expected = $canonicalAc
   if (($parsed.Owner -cne 'BA') -and ($parsed.Owner -cne $administratorsSid)) {
     return "owner is $($parsed.Owner)"
   }
-  if ($null -eq $parsed.Flags) {
-    return 'DACL is missing'
-  }
-  if ($parsed.Flags -cmatch 'NO_ACCESS_CONTROL') {
-    return 'DACL is NULL'
+  $problem = Get-GooGetMissingDaclProblem $parsed
+  if ($problem) {
+    return $problem
   }
   if ($parsed.Flags -cnotmatch 'P') {
     return 'DACL is not protected'
@@ -253,10 +528,73 @@ function Get-GooGetSddlProblem([string]$sddl, [string[]]$expected = $canonicalAc
   return ''
 }
 
-# Returns an empty string if the owner and DACL of $path are canonical, or a
-# description of the first difference otherwise.
+# Returns an empty string if the owner and DACL of $path, the root, are
+# trusted, or a description of the first problem otherwise.
 function Get-GooGetRootAclProblem([string]$path) {
   return Get-GooGetSddlProblem (Get-GooGetRootSddl $path)
+}
+
+# Returns the DACL entries that a repair of the root, whose descriptor is
+# $sddl, writes: the canonical entries, then every allow entry of $sddl that
+# gives at most read access and is not for a canonical SID or a SID in
+# S-1-3, with only the flags OI, CI, NP and IO. Such an entry without OI and
+# CI loses NP, and is left out if it is inherit-only, because it would have
+# no effect.
+function Get-GooGetRepairedAces([string]$sddl) {
+  $aces = @($canonicalAces)
+  $infos = @($canonicalAceInfos)
+  $parsed = ConvertFrom-GooGetSddl $sddl
+  if (($null -eq $parsed) -or (Get-GooGetMissingDaclProblem $parsed)) {
+    return $aces
+  }
+  foreach ($text in $parsed.Aces) {
+    $ace = ConvertFrom-GooGetAce $text
+    if (($ace.Type -cne 'A') -or (-not $ace.Sid) -or ($canonicalSids -ccontains $ace.Sid) -or ($ace.Sid -clike 'S-1-3-*') -or ($ace.Mask -eq 0) -or -not (Test-GooGetReadOnlyAce $ace)) {
+      continue
+    }
+    $flags = @(@('OI', 'CI', 'NP', 'IO') | Where-Object { $ace.Flags -ccontains $_ })
+    if (($flags -cnotcontains 'OI') -and ($flags -cnotcontains 'CI')) {
+      if ($flags -ccontains 'IO') {
+        continue
+      }
+      $flags = @()
+    }
+    $kept = "(A;$($flags -join '');0x$('{0:x}' -f $ace.Mask);;;$($ace.Trustee))"
+    $keptInfo = ConvertFrom-GooGetAce $kept
+    $duplicate = $false
+    foreach ($info in $infos) {
+      $duplicate = $duplicate -or (Test-GooGetSameAce $info $keptInfo)
+    }
+    if (-not $duplicate) {
+      $aces += $kept
+      $infos += $keptInfo
+    }
+  }
+  return $aces
+}
+
+# Writes a warning for each explicit entry of $sddl, the descriptor of $path
+# before a repair, that is for a SID other than the trusted ones and that the
+# repair removes because it is not covered by $kept.
+function Write-GooGetRemovedAceWarnings([string]$path, [string]$sddl, [string[]]$kept) {
+  $parsed = ConvertFrom-GooGetSddl $sddl
+  if (($null -eq $parsed) -or (Get-GooGetMissingDaclProblem $parsed)) {
+    return
+  }
+  $keptInfos = @(foreach ($text in $kept) { ConvertFrom-GooGetAce $text })
+  foreach ($text in $parsed.Aces) {
+    $ace = ConvertFrom-GooGetAce $text
+    if (($ace.Flags -ccontains 'ID') -or ($trustedSids -ccontains $ace.Sid)) {
+      continue
+    }
+    $isKept = $false
+    foreach ($info in $keptInfos) {
+      $isKept = $isKept -or (Test-GooGetAceCovered $ace $info)
+    }
+    if (-not $isKept) {
+      Write-Host "Warning: removing the access entry $text for $($ace.Trustee) from $path. Only read access is kept for SIDs other than Administrators, SYSTEM and TrustedInstaller."
+    }
+  }
 }
 
 # Runs icacls on $path without following a reparse point. $target, which is
@@ -289,20 +627,20 @@ function Remove-GooGetAclDirectory([string]$directory, [string]$file) {
   Remove-Item -LiteralPath $directory -Force
 }
 
-# Replaces the DACL of $root with the canonical one in a single write that
-# leaves its owner, primary group and SACL unchanged. icacls cannot remove
-# entries for SIDs that do not map to an account, and Get-Acl merges an
-# entry into another entry of the same trustee that covers it, so the
-# entries are not removed one by one. Instead, icacls /restore writes the
-# canonical DACL from a file, and /L keeps it from following a reparse point
-# at $root.
+# Replaces the DACL of $root with a protected one that holds the SDDL entries
+# $aces, in a single write that leaves its owner, primary group and SACL
+# unchanged. icacls cannot remove entries for SIDs that do not map to an
+# account, and Get-Acl merges an entry into another entry of the same
+# trustee that covers it, so the entries are not removed one by one.
+# Instead, icacls /restore writes the DACL from a file, and /L keeps it from
+# following a reparse point at $root.
 #
 # The file is written to a new directory in Program Files that is first
 # restricted to Administrators and SYSTEM, and it is read back before it is
 # used. Only they can change it before icacls /restore reads it again; such
 # a change is written to $root and then reported by the final check in
 # Set-GooGetRootPermissions.
-function Set-GooGetRootDacl([string]$root) {
+function Set-GooGetRootDacl([string]$root, [string[]]$aces) {
   if (-not $env:ProgramFiles) {
     throw "Permissions on $root were not applied (ProgramFiles is not set)."
   }
@@ -310,7 +648,7 @@ function Set-GooGetRootDacl([string]$root) {
   # The icacls /save format: the name of the entry, then its DACL in SDDL
   # form. P protects the DACL, and AI marks it as auto-inherited, as icacls
   # /inheritance:r does.
-  $lines = @($split.Leaf, "D:PAI$($canonicalAces -join '')")
+  $lines = @($split.Leaf, "D:PAI$($aces -join '')")
   $directory = Join-Path $env:ProgramFiles "$aclDirectoryPrefix$(Get-Random)"
   $file = Join-Path $directory 'acl.txt'
   # New-Item fails if the path exists.
@@ -323,7 +661,7 @@ function Set-GooGetRootDacl([string]$root) {
     Invoke-GooGetIcacls $directory (@('/inheritance:r', '/grant:r') + $aclDirectoryGrants)
     Assert-RegularDirectory $directory
     $sddl = Get-GooGetRootSddl $directory
-    $problem = Get-GooGetSddlProblem $sddl $aclDirectoryAces
+    $problem = Get-GooGetExactSddlProblem $sddl $aclDirectoryAces
     if ($problem) {
       throw "Refusing to use $directory ($problem): $sddl"
     }
@@ -352,6 +690,136 @@ function Set-GooGetRootDacl([string]$root) {
   }
 }
 
+# Returns whether the DACL in $sddl may have a deny entry for Everyone: it
+# has one, or $sddl cannot be parsed.
+function Test-GooGetEveryoneDeny([string]$sddl) {
+  $parsed = ConvertFrom-GooGetSddl $sddl
+  if ($null -eq $parsed) {
+    return $true
+  }
+  foreach ($ace in $parsed.Aces) {
+    $fields = @(($ace -replace '^\(|\)$', '') -split ';')
+    if ((@('D', 'OD', 'XD') -ccontains $fields[0]) -and (@('WD', $everyoneSid) -ccontains $fields[5])) {
+      return $true
+    }
+  }
+  return $false
+}
+
+# Removes the deny entry for Everyone that Set-GooGetRootPermissions adds to
+# $root, after a failed repair. icacls removes every deny entry for Everyone,
+# so if $keep is set because the DACL already had one, the entry stays and
+# the root stays closed until a repair succeeds. A failure is reported, not
+# thrown, so that the error that stopped the repair is the one reported.
+function Remove-GooGetRootDeny([string]$root, $keep) {
+  if ($keep) {
+    Write-Host "Kept the deny entry for Everyone on $root because its DACL already had a deny entry for Everyone. Run install.ps1 again to finish the repair."
+    return
+  }
+  try {
+    Invoke-GooGetIcacls $root @('/remove:d', "*$everyoneSid")
+  } catch {
+    Write-Host "Could not remove the deny entry for Everyone from ${root}: $($_.Exception.Message)"
+  }
+}
+
+# Returns the number of hard links of the file $path.
+function Get-GooGetLinkCount([string]$path) {
+  $global:LASTEXITCODE = 0
+  $names = @(& $fsutil hardlink list $path)
+  if ($LASTEXITCODE -ne 0) {
+    throw "Refusing to use $path because its hard links cannot be listed: fsutil exited with code $LASTEXITCODE."
+  }
+  return @($names | Where-Object { $_ -match '\S' }).Count
+}
+
+# Returns the problems of the entry $path, whose directory listing item is
+# $item, as Get-GooGetSddlProblems returns them, and its descriptor as Sddl.
+# A descriptor that cannot be read has both problems. It throws if the entry
+# is a reparse point or a file with more than one hard link, which are never
+# changed.
+function Get-GooGetEntryProblems([string]$path, $item) {
+  $attrs = [int]$item.Attributes
+  if (($attrs -band $reparsePointAttribute) -ne 0) {
+    throw "Refusing to use $path because it is not a regular file or directory (attributes: $($item.Attributes)). Remove it and run install.ps1 again."
+  }
+  $isDirectory = ($attrs -band $directoryAttribute) -ne 0
+  if (-not $isDirectory) {
+    $links = Get-GooGetLinkCount $path
+    if ($links -ne 1) {
+      throw "Refusing to use $path because it has $links hard links. Remove it and run install.ps1 again."
+    }
+  }
+  try {
+    $sddl = Get-GooGetRootSddl $path
+  } catch {
+    # Taking ownership makes the descriptor readable.
+    $problem = "cannot read permissions: $($_.Exception.Message)"
+    return @{ Owner = $problem; Dacl = $problem; Sddl = '' }
+  }
+  $problems = Get-GooGetSddlProblems $sddl 'entry' $isDirectory
+  $problems.Sddl = $sddl
+  return $problems
+}
+
+# Checks the direct entries of $root, then those of its subdirectories named
+# in $entrySubdirectories, which are checked first as entries of $root. If
+# $repair is set, an entry with an untrusted owner gets the owner
+# Administrators, an entry with an untrusted DACL gets only the entries it
+# inherits, and the function returns whether it changed anything; otherwise
+# an entry that is not trusted fails the check. Deeper entries are not
+# checked, and links are refused, never followed.
+function Invoke-GooGetEntryCheck([string]$root, $repair) {
+  $changed = $false
+  $directories = @($root)
+  for ($i = 0; $i -lt $directories.Count; $i++) {
+    $directory = $directories[$i]
+    foreach ($item in @(Get-ChildItem -LiteralPath $directory -Force)) {
+      $path = "$directory\$($item.Name)"
+      $problems = Get-GooGetEntryProblems $path $item
+      $problem = $problems.Dacl
+      if ($problems.Owner) {
+        $problem = $problems.Owner
+      }
+      if ($problem -and (-not $repair)) {
+        throw "Permissions on $path were not applied ($problem)."
+      }
+      if ($problem) {
+        Write-Host "Setting permissions on $path ($problem)."
+        if ($problems.Owner) {
+          Invoke-GooGetIcacls $path @('/setowner', "*$administratorsSid")
+        }
+        if ($problems.Dacl) {
+          Write-GooGetRemovedAceWarnings $path $problems.Sddl @()
+          Invoke-GooGetIcacls $path @('/reset')
+        }
+        $changed = $true
+      }
+      if (($i -eq 0) -and ($entrySubdirectories -contains $item.Name) -and (([int]$item.Attributes -band $directoryAttribute) -ne 0)) {
+        $directories += $path
+      }
+    }
+  }
+  return $changed
+}
+
+# Repairs the entries that Invoke-GooGetEntryCheck checks, and checks them
+# again if it changed any.
+function Repair-GooGetEntries([string]$root) {
+  if (Invoke-GooGetEntryCheck $root $true) {
+    $null = Invoke-GooGetEntryCheck $root $false
+  }
+}
+
+# Throws unless the owner and DACL of $root are trusted.
+function Assert-GooGetRootAcl([string]$root) {
+  $sddl = Get-GooGetRootSddl $root
+  $problem = Get-GooGetSddlProblem $sddl
+  if ($problem) {
+    throw "Permissions on $root were not applied ($problem): $sddl"
+  }
+}
+
 function Set-GooGetRootPermissions([string]$root) {
   $root = Resolve-GooGetRootPath $root
   $created = $false
@@ -365,43 +833,69 @@ function Set-GooGetRootPermissions([string]$root) {
   Assert-RegularFileIfPresent $googetExe
   Assert-ResolvedPath $root
 
+  $sddl = $null
   try {
-    $problem = Get-GooGetRootAclProblem $root
+    $sddl = Get-GooGetRootSddl $root
+    $problems = Get-GooGetSddlProblems $sddl 'root' $true
   } catch {
     # Taking ownership below makes the descriptor readable.
     $problem = "cannot read permissions: $($_.Exception.Message)"
+    $problems = @{ Owner = $problem; Dacl = $problem }
   }
-  if ($problem) {
+  if ($problems.Owner -and -not $problems.Dacl) {
+    Write-Host "Setting the owner of $root ($($problems.Owner))."
+    Invoke-GooGetIcacls $root @('/setowner', "*$administratorsSid")
+    Assert-GooGetRootAcl $root
+  } elseif ($problems.Dacl) {
+    $problem = $problems.Dacl
+    if ($problems.Owner) {
+      $problem = $problems.Owner
+    }
     Write-Host "Setting permissions on $root ($problem)."
     # Each step sets the owner, removes entries, sets canonical ones or adds
     # a deny entry, so no step grants more than the earlier entries plus the
     # canonical ones, unless an administrator changes the file that
-    # Set-GooGetRootDacl writes.
+    # Set-GooGetRootDacl writes. The final write keeps the earlier allow
+    # entries that give at most read access.
     Invoke-GooGetIcacls $root @('/setowner', "*$administratorsSid")
+    if ($null -eq $sddl) {
+      $sddl = Get-GooGetRootSddl $root
+    }
+    $aces = Get-GooGetRepairedAces $sddl
+    Write-GooGetRemovedAceWarnings $root $sddl $aces
     # Removes inherited entries and replaces the entries of the canonical
     # trustees, so that only explicit entries of other trustees remain until
     # the final write. This also protects the DACL, which must come
     # first: icacls applies the inheritable entries of the parent again when
     # it changes a DACL that is not protected.
     Invoke-GooGetIcacls $root (@('/inheritance:r', '/grant:r') + $canonicalGrants)
-    # Denies deleting, renaming, changing the permissions or owner of, adding
-    # entries to and writing data or attributes of the root itself to
-    # everyone, so that it cannot be replaced or changed before
-    # Set-GooGetRootDacl writes it. The entry is not inherited, and the final
-    # write removes it. Owners keep their implicit right to change the
-    # permissions.
-    Invoke-GooGetIcacls $root @('/deny', '*S-1-1-0:(DE,WDAC,WO,WD,AD,WEA,WA)')
-    Assert-RegularDirectory $root
-    Set-GooGetRootDacl $root
-    $sddl = Get-GooGetRootSddl $root
-    $problem = Get-GooGetSddlProblem $sddl
-    if ($problem) {
-      throw "Permissions on $root were not applied ($problem): $sddl"
+    $keepDeny = Test-GooGetEveryoneDeny (Get-GooGetRootSddl $root)
+    $succeeded = $false
+    try {
+      # Denies deleting, renaming, changing the permissions or owner of,
+      # adding entries to and writing data or attributes of the root itself
+      # to everyone, so that it cannot be replaced or changed before
+      # Set-GooGetRootDacl writes it. The entry is not inherited, and the
+      # final write removes it. Owners keep their implicit right to change
+      # the permissions.
+      Invoke-GooGetIcacls $root @('/deny', "*${everyoneSid}:(DE,WDAC,WO,WD,AD,WEA,WA)")
+      Assert-RegularDirectory $root
+      Set-GooGetRootDacl $root $aces
+      Assert-GooGetRootAcl $root
+      $succeeded = $true
+    } finally {
+      # The deny entry would keep googet from creating files in the root.
+      # Unlike catch, finally also runs when the pipeline is stopped, and the
+      # error is rethrown after it.
+      if (-not $succeeded) {
+        Remove-GooGetRootDeny $root $keepDeny
+      }
     }
   }
   if ($created -and (@(Get-ChildItem -LiteralPath $root -Force).Count -ne 0)) {
     throw "Refusing to use $root because entries were added to it before its permissions were set."
   }
+  Repair-GooGetEntries $root
   # The ACL read-back follows a reparse point, so recheck the root and
   # googet.exe before updating the environment.
   Assert-RegularDirectory $root
