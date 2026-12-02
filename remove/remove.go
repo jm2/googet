@@ -18,8 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/google/googet/v2/client"
 	"github.com/google/googet/v2/download"
@@ -39,7 +42,9 @@ const (
 	RunUninstaller Mode = iota
 	// SkipUninstaller removes the package's files, cached package, googet's
 	// "Add or remove programs" entry and database entry without running its
-	// uninstall command, so the package is never read or downloaded.
+	// uninstall command, so the package is never read or downloaded. Software
+	// that the uninstall command would have removed, such as an MSI product,
+	// stays installed but is no longer tracked by googet.
 	SkipUninstaller
 	// DBOnly only removes the database entry. It doesn't run the uninstall
 	// command, and leaves the files and the cached package in place.
@@ -69,6 +74,9 @@ func (m Mode) String() string {
 // for download.
 var ErrPackageUnavailable = errors.New("package needed by its uninstall command is not available")
 
+// systemUninstall runs a package's uninstall command. Tests replace it.
+var systemUninstall = system.Uninstall
+
 // runUninstall runs the uninstall command for ps, if it has one. The package
 // is only read from the cache, or downloaded again, when the command needs
 // it.
@@ -81,12 +89,7 @@ func runUninstall(ctx context.Context, ps *client.PackageState, downloader *clie
 		if err != nil {
 			return err
 		}
-		defer func() {
-			if err := oswrap.RemoveAll(dir); err != nil {
-				logger.Error(err)
-			}
-		}()
-		return system.Uninstall(dir, ps)
+		return uninstallIn(dir, ps)
 	}
 
 	if ps.LocalPath == "" {
@@ -114,25 +117,79 @@ func runUninstall(ctx context.Context, ps *client.PackageState, downloader *clie
 			return fmt.Errorf("%w: %s is not cached and its DownloadURL was not saved", ErrPackageUnavailable, name)
 		}
 		if err := download.Package(ctx, ps.DownloadURL, ps.LocalPath, ps.Checksum, downloader); err != nil {
-			return fmt.Errorf("%w: redownloading %s failed, it may no longer exist in the repo: %w", ErrPackageUnavailable, name, err)
+			if download.IsPermanent(err) && !download.IsProxyAuthRequired(err) {
+				return fmt.Errorf("%w: redownloading %s failed, it may no longer exist in the repo: %w", ErrPackageUnavailable, name, err)
+			}
+			// A cancelled run, a proxy or network error, a proxy that
+			// needs other credentials or a server error doesn't show that
+			// the package is gone, so a later run may still download it.
+			return fmt.Errorf("redownloading %s failed: %w", name, err)
 		}
 	}
 
-	// Remove the extraction directory however this returns, including when
-	// the extraction itself fails part way. A cached path with no extension
-	// would name the package itself, which must be kept on failure.
-	if dir := download.ExtractDir(ps.LocalPath); dir != ps.LocalPath {
-		defer func() {
-			if err := oswrap.RemoveAll(dir); err != nil {
-				logger.Error(err)
-			}
-		}()
-	}
 	eDir, err := download.ExtractPkg(ps.LocalPath)
 	if err != nil {
+		// Remove whatever a partial extraction left, which holds no logs. A
+		// cached path with no extension would name the package itself,
+		// which must be kept.
+		if dir := download.ExtractDir(ps.LocalPath); dir != ps.LocalPath {
+			removeDir(dir)
+		}
 		return err
 	}
-	return system.Uninstall(eDir, ps)
+	return uninstallIn(eDir, ps)
+}
+
+// uninstallIn runs the uninstall command for ps in dir, which also holds its
+// logs. dir is removed when the command succeeds. When it fails, dir is kept
+// if it holds any logs, and the returned error names them.
+//
+// A kept dir is either the package's extraction directory in the cache
+// (<cache>/<name>.<arch>.<version>, next to the cached package) or, when the
+// command doesn't need the package, a googet-remove-* directory under the
+// system temp directory. The package stays installed. A later remove of the
+// same package extracts into the same cache directory, replacing its files,
+// and removes it once the uninstall succeeds. A successful reinstall of the
+// same version also removes it, and so does googet clean, which only keeps
+// the cached packages of installed packages. googet never removes a kept temp
+// directory.
+func uninstallIn(dir string, ps *client.PackageState) error {
+	err := systemUninstall(dir, ps)
+	if err == nil {
+		removeDir(dir)
+		return nil
+	}
+	logs := findLogs(dir)
+	if len(logs) == 0 {
+		removeDir(dir)
+		return err
+	}
+	return fmt.Errorf("%w; uninstall logs kept at %s", err, strings.Join(logs, ", "))
+}
+
+// findLogs returns the paths of the .log files under dir, in lexical order.
+func findLogs(dir string) []string {
+	var logs []string
+	// The callback never returns an error, so WalkDir doesn't either: an
+	// unreadable entry is logged and the rest are still listed.
+	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			logger.Errorf("Listing uninstall logs: %v", err)
+			return nil
+		}
+		if !d.IsDir() && strings.EqualFold(filepath.Ext(path), ".log") {
+			logs = append(logs, path)
+		}
+		return nil
+	})
+	return logs
+}
+
+// removeDir removes dir and everything in it, logging any error.
+func removeDir(dir string) {
+	if err := oswrap.RemoveAll(dir); err != nil {
+		logger.Error(err)
+	}
 }
 
 // removeInstalledFiles removes the files and then the directories a package

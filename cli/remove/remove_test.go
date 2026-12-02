@@ -313,6 +313,7 @@ func TestUnavailableHint(t *testing.T) {
 	}{
 		{"unavailable", unavailable, true},
 		{"wrapped again", fmt.Errorf("removing bar: %w", unavailable), true},
+		{"transient download failure", fmt.Errorf("redownloading bar.noarch.1 failed: %w", context.Canceled), false},
 		{"other error", errors.New("package not found in state file"), false},
 		{"error naming the sentinel text", errors.New(remove.ErrPackageUnavailable.Error()), false},
 		{"nil", nil, false},
@@ -325,7 +326,7 @@ func TestUnavailableHint(t *testing.T) {
 				}
 				return
 			}
-			for _, want := range []string{"googet remove -skip_uninstaller foo", "depend"} {
+			for _, want := range []string{"googet remove -skip_uninstaller foo", "stays installed but is no longer tracked", "depend"} {
 				if !strings.Contains(got, want) {
 					t.Errorf("unavailableHint(%v) = %q, want it to contain %q", tc.err, got, want)
 				}
@@ -334,10 +335,13 @@ func TestUnavailableHint(t *testing.T) {
 	}
 }
 
-// When a package's uninstall command needs the package and it can't be
-// downloaded, Execute fails and tells the user on stderr how to remove it
-// without running the uninstall command.
-func TestExecutePrintsUnavailableHint(t *testing.T) {
+// runRemoveUnavailable installs foo, whose uninstall command needs the
+// package, with the package missing from the cache and its DownloadURL
+// answering 404. It runs remove foo with ctx and returns the exit status,
+// stderr and the number of download requests, after checking that foo is
+// still installed.
+func runRemoveUnavailable(t *testing.T, ctx context.Context) (subcommands.ExitStatus, string, int32) {
+	t.Helper()
 	logger.Init("GooGet", false, false, io.Discard)
 	settings.Initialize(t.TempDir(), false)
 	var requests atomic.Int32
@@ -370,16 +374,7 @@ func TestExecutePrintsUnavailableHint(t *testing.T) {
 		t.Fatal(err)
 	}
 	var status subcommands.ExitStatus
-	_, stderr := captureStdio(t, func() { status = cmd.Execute(t.Context(), fs) })
-	if status != subcommands.ExitFailure {
-		t.Errorf("Execute() = %v, want ExitFailure (%v)", status, subcommands.ExitFailure)
-	}
-	if requests.Load() == 0 {
-		t.Error("Execute() did not try to download the package")
-	}
-	if want := unavailableHint("foo", remove.ErrPackageUnavailable); !strings.Contains(stderr, want) {
-		t.Errorf("Execute() wrote %q to stderr, want it to contain the hint %q", stderr, want)
-	}
+	_, stderr := captureStdio(t, func() { status = cmd.Execute(ctx, fs) })
 
 	db, err = googetdb.NewDB(settings.DBFile())
 	if err != nil {
@@ -392,5 +387,37 @@ func TestExecutePrintsUnavailableHint(t *testing.T) {
 	}
 	if ps.PackageSpec == nil {
 		t.Error("Execute() removed foo from the database, want it kept")
+	}
+	return status, stderr, requests.Load()
+}
+
+// TestExecutePrintsUnavailableHint checks that when a package's uninstall
+// command needs the package and it can't be downloaded, Execute fails and tells
+// the user on stderr how to remove it without running the uninstall command.
+func TestExecutePrintsUnavailableHint(t *testing.T) {
+	status, stderr, requests := runRemoveUnavailable(t, t.Context())
+	if status != subcommands.ExitFailure {
+		t.Errorf("Execute() = %v, want ExitFailure (%v)", status, subcommands.ExitFailure)
+	}
+	if requests == 0 {
+		t.Error("Execute() did not try to download the package")
+	}
+	if want := unavailableHint("foo", remove.ErrPackageUnavailable); !strings.Contains(stderr, want) {
+		t.Errorf("Execute() wrote %q to stderr, want it to contain the hint %q", stderr, want)
+	}
+}
+
+// TestExecuteNoHintForTransientFailure checks that a download failing for a
+// reason that may pass, here a cancelled run, doesn't show that the package is
+// gone, so Execute fails without suggesting -skip_uninstaller.
+func TestExecuteNoHintForTransientFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	status, stderr, _ := runRemoveUnavailable(t, ctx)
+	if status != subcommands.ExitFailure {
+		t.Errorf("Execute() = %v, want ExitFailure (%v)", status, subcommands.ExitFailure)
+	}
+	if strings.Contains(stderr, "-skip_uninstaller") {
+		t.Errorf("Execute() wrote %q to stderr, want no -skip_uninstaller hint", stderr)
 	}
 }

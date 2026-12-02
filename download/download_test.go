@@ -746,6 +746,32 @@ func TestIsPermanent(t *testing.T) {
 	}
 }
 
+func TestIsProxyAuthRequired(t *testing.T) {
+	status := func(code int) error {
+		return &statusError{url: "http://example.com/pkg.goo", code: code, status: fmt.Sprintf("%d %s", code, http.StatusText(code))}
+	}
+	for _, tc := range []struct {
+		desc string
+		err  error
+		want bool
+	}{
+		{"407", status(http.StatusProxyAuthRequired), true},
+		{"wrapped 407", fmt.Errorf("attempt: %w", status(http.StatusProxyAuthRequired)), true},
+		{"googleapi 407", &googleapi.Error{Code: http.StatusProxyAuthRequired}, true},
+		{"401", status(http.StatusUnauthorized), false},
+		{"404", status(http.StatusNotFound), false},
+		{"googleapi 403", &googleapi.Error{Code: http.StatusForbidden}, false},
+		{"other", errors.New("other"), false},
+		{"nil", nil, false},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			if got := IsProxyAuthRequired(tc.err); got != tc.want {
+				t.Errorf("IsProxyAuthRequired(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestPackageRetriesByStatus checks that Package stops after one attempt on a
 // permanent GET status and retries the rest up to maxAttempts.
 func TestPackageRetriesByStatus(t *testing.T) {

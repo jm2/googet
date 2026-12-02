@@ -446,21 +446,61 @@ func TestUninstallPkgPackageUnavailable(t *testing.T) {
 	}
 }
 
-// When the download fails, the download error is wrapped along with
-// ErrPackageUnavailable, so callers can still tell why, for example that the
-// removal was cancelled.
-func TestUninstallPkgPackageUnavailableWrapsCause(t *testing.T) {
-	f := newRemoveFixture(t, goolib.PkgSpec{Uninstall: goolib.ExecFile{Path: "uninstall.sh"}})
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	err := f.uninstall(ctx, RunUninstaller)
-	if !errors.Is(err, ErrPackageUnavailable) {
-		t.Errorf("uninstallPkg error = %v, want ErrPackageUnavailable", err)
+// TestUninstallPkgTransientDownloadFailure checks that a download failing for
+// a reason that may pass, such as a cancelled run or a server error, doesn't
+// show that the package is gone, so the error doesn't match
+// ErrPackageUnavailable. It still wraps the download error, so callers can tell
+// why, and nothing is removed. The server error case waits for
+// download.Package's retries, about 3s.
+func TestUninstallPkgTransientDownloadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, ps *client.PackageState) context.Context
+		want  string
+	}{
+		{"cancelled", func(t *testing.T, ps *client.PackageState) context.Context {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			return ctx
+		}, context.Canceled.Error()},
+		{"server error", func(t *testing.T, ps *client.PackageState) context.Context {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			}))
+			t.Cleanup(srv.Close)
+			ps.DownloadURL = srv.URL + "/" + filepath.Base(ps.LocalPath)
+			return t.Context()
+		}, "503"},
+		{"proxy authentication required", func(t *testing.T, ps *client.PackageState) context.Context {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
+			}))
+			t.Cleanup(srv.Close)
+			ps.DownloadURL = srv.URL + "/" + filepath.Base(ps.LocalPath)
+			return t.Context()
+		}, "407"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ctx context.Context
+			f := newRemoveFixture(t, goolib.PkgSpec{Uninstall: goolib.ExecFile{Path: "uninstall.sh"}}, func(ps *client.PackageState) {
+				ctx = tc.setup(t, ps)
+			})
+			err := f.uninstall(ctx, RunUninstaller)
+			if err == nil {
+				t.Fatal("uninstallPkg succeeded, want a download error")
+			}
+			if errors.Is(err, ErrPackageUnavailable) {
+				t.Errorf("uninstallPkg error = %v, want one that doesn't match ErrPackageUnavailable", err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("uninstallPkg error = %v, want it to contain %q", err, tc.want)
+			}
+			if tc.name == "cancelled" && !errors.Is(err, context.Canceled) {
+				t.Errorf("uninstallPkg error = %v, want it to wrap context.Canceled", err)
+			}
+			f.checkKept(t)
+		})
 	}
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("uninstallPkg error = %v, want it to wrap context.Canceled", err)
-	}
-	f.checkKept(t)
 }
 
 // Each mode removes what its doc comment says. foo has an uninstall script and
@@ -684,11 +724,12 @@ func writeGoo(t *testing.T, path string, files map[string]string) {
 	}
 }
 
-// The uninstall script runs from the package extracted next to the cached
-// package, and the extraction directory is removed afterwards whether the
-// script succeeds or fails. If it fails, nothing else is removed. This runs
-// the script with /bin/sh, so it is Linux only: goolib.Exec runs nothing on
-// macOS and picks the interpreter by extension on Windows.
+// TestUninstallPkgScript checks that the uninstall script runs from the package
+// extracted next to the cached package. If it succeeds, the extraction
+// directory is removed with the package. If it fails, nothing is removed, the
+// extraction directory and its log are kept, and the error names the log. This
+// runs the script with /bin/sh, so it is Linux only: goolib.Exec runs nothing
+// on macOS and picks the interpreter by extension on Windows.
 func TestUninstallPkgScript(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("runs a shell script, which goolib.Exec only supports on Linux")
@@ -728,8 +769,16 @@ func TestUninstallPkgScript(t *testing.T) {
 			left := dirNames(t, cache)
 			if tc.wantErr {
 				f.checkKept(t)
-				if len(left) != 1 || left[0] != filepath.Base(goo) {
-					t.Errorf("cache dir holds %v, want only the cached package", left)
+				want := []string{"foo.noarch.1.0.0@1", filepath.Base(goo)}
+				if !reflect.DeepEqual(left, want) {
+					t.Errorf("cache dir holds %v, want %v", left, want)
+				}
+				log := filepath.Join(cache, "foo.noarch.1.0.0@1", "googet_remove.log")
+				if !exists(t, log) {
+					t.Errorf("uninstall log %s was removed, want it kept", log)
+				}
+				if !strings.Contains(err.Error(), log) {
+					t.Errorf("uninstallPkg error = %v, want it to name the log %s", err, log)
 				}
 				return
 			}
@@ -816,5 +865,201 @@ func TestUninstallPkgLocalPathWithoutExtension(t *testing.T) {
 	f.checkKept(t)
 	if !exists(t, pkg) {
 		t.Errorf("cached package %s was removed, want it kept", pkg)
+	}
+}
+
+// stubUninstall replaces systemUninstall with fn for the rest of the test.
+func stubUninstall(t *testing.T, fn func(dir string, ps *client.PackageState) error) {
+	t.Helper()
+	orig := systemUninstall
+	systemUninstall = fn
+	t.Cleanup(func() { systemUninstall = orig })
+}
+
+// isolateTempDir points the temp root at a fresh directory and returns the
+// pattern matching the directories runUninstall creates there. os.TempDir
+// reads TMPDIR on Unix and TMP, then TEMP, on Windows.
+func isolateTempDir(t *testing.T) string {
+	t.Helper()
+	tmp := t.TempDir()
+	for _, v := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(v, tmp)
+	}
+	return filepath.Join(os.TempDir(), "googet-remove-*")
+}
+
+// TestUninstallPkgMsiUsesEmptyDir checks that an MSI package without an
+// uninstall script is removed by its registry uninstaller on Windows, and by
+// nothing elsewhere, so the package isn't needed and the uninstall command gets
+// an empty directory for its log. If the command fails, the files and DB entry
+// are kept, and so is the directory when the command wrote a log there, which
+// the error names.
+func TestUninstallPkgMsiUsesEmptyDir(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		log     string // Written to the directory by the uninstall command.
+		fail    bool
+		wantDir bool
+	}{
+		{name: "succeeds", log: "msi_uninstall.log"},
+		{name: "fails with a log", log: "msi_uninstall.log", fail: true, wantDir: true},
+		{name: "fails without a log", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pattern := isolateTempDir(t)
+			f := newRemoveFixture(t, goolib.PkgSpec{Install: goolib.ExecFile{Path: "app.msi"}})
+			var dirs []string
+			stubUninstall(t, func(dir string, ps *client.PackageState) error {
+				dirs = append(dirs, dir)
+				if names := dirNames(t, dir); len(names) != 0 {
+					t.Errorf("uninstall directory %s holds %v, want it empty", dir, names)
+				}
+				if tc.log != "" {
+					if err := os.WriteFile(filepath.Join(dir, tc.log), []byte("log"), 0644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.fail {
+					return errors.New("uninstaller failed")
+				}
+				return nil
+			})
+
+			err := f.uninstall(t.Context(), RunUninstaller)
+			if len(dirs) != 1 {
+				t.Fatalf("uninstall command ran %d times, want 1", len(dirs))
+			}
+			if matched, _ := filepath.Match(pattern, dirs[0]); !matched {
+				t.Errorf("uninstall directory = %s, want one matching %s", dirs[0], pattern)
+			}
+			f.checkNoRequests(t)
+			if got := exists(t, dirs[0]); got != tc.wantDir {
+				t.Errorf("uninstall directory kept = %v, want %v", got, tc.wantDir)
+			}
+			if !tc.fail {
+				if err != nil {
+					t.Fatalf("uninstallPkg: %v", err)
+				}
+				f.checkRemoved(t)
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "uninstaller failed") {
+				t.Fatalf("uninstallPkg error = %v, want the uninstaller's error", err)
+			}
+			f.checkKept(t)
+			if log := filepath.Join(dirs[0], tc.log); tc.wantDir && !strings.Contains(err.Error(), log) {
+				t.Errorf("uninstallPkg error = %v, want it to name the log %s", err, log)
+			}
+		})
+	}
+}
+
+// TestUninstallPkgFailureKeepsExtractionDir checks that a failed uninstall
+// keeps the extraction directory in the cache, with the log the command wrote
+// there, and the error names the log. Removing an unrelated package leaves it
+// in place. Removing the package again extracts into the same directory and,
+// once the command succeeds, removes it along with the package. The removal of
+// another package is the unrelated run used here, as it is the other cache user
+// this package can drive; installs and googet clean are in other packages.
+func TestUninstallPkgFailureKeepsExtractionDir(t *testing.T) {
+	cache := t.TempDir()
+	goo := filepath.Join(cache, "foo.noarch.1.0.0@1.goo")
+	writeGoo(t, goo, map[string]string{"uninstall.sh": "#!/bin/sh\n"})
+	f := newRemoveFixture(t, goolib.PkgSpec{Uninstall: goolib.ExecFile{Path: "uninstall.sh"}}, func(ps *client.PackageState) {
+		ps.LocalPath = goo
+		ps.Checksum = "" // A local install, so the cache isn't checked.
+	})
+	bar := f.add(t, goolib.PkgSpec{Name: "bar"})
+	extracted := filepath.Join(cache, "foo.noarch.1.0.0@1")
+	log := filepath.Join(extracted, "uninstall.sh.log")
+	fooFails := true
+	stubUninstall(t, func(dir string, ps *client.PackageState) error {
+		if ps.PackageSpec.Name != "foo" {
+			return nil
+		}
+		if dir != extracted {
+			t.Errorf("uninstall directory = %s, want %s", dir, extracted)
+		}
+		if !exists(t, filepath.Join(dir, "uninstall.sh")) {
+			t.Errorf("uninstall.sh not extracted into %s", dir)
+		}
+		if err := os.WriteFile(log, []byte("log"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if fooFails {
+			return errors.New("uninstall script failed")
+		}
+		return nil
+	})
+
+	err := f.uninstall(t.Context(), RunUninstaller)
+	if err == nil || !strings.Contains(err.Error(), "uninstall script failed") {
+		t.Fatalf("uninstallPkg error = %v, want the script's error", err)
+	}
+	if !strings.Contains(err.Error(), log) {
+		t.Errorf("uninstallPkg error = %v, want it to name the log %s", err, log)
+	}
+	if !exists(t, log) {
+		t.Fatalf("uninstall log %s was removed, want it kept", log)
+	}
+	f.checkKept(t)
+	if !exists(t, goo) {
+		t.Errorf("cached package %s was removed, want it kept", goo)
+	}
+
+	if err := uninstallPkg(t.Context(), goolib.PackageInfo{Name: "bar", Arch: "noarch"}, RunUninstaller, f.d, f.db); err != nil {
+		t.Fatalf("uninstallPkg(bar): %v", err)
+	}
+	f.checkRemoved(t, bar)
+	if !exists(t, log) {
+		t.Errorf("uninstall log %s was removed by removing bar, want it kept", log)
+	}
+
+	fooFails = false
+	if err := f.uninstall(t.Context(), RunUninstaller); err != nil {
+		t.Fatalf("uninstallPkg retry: %v", err)
+	}
+	f.checkRemoved(t)
+	f.checkNoRequests(t)
+	if left := dirNames(t, cache); len(left) != 0 {
+		t.Errorf("cache dir holds %v after a successful retry, want nothing", left)
+	}
+}
+
+// TestUninstallPkgUnpackDirFallback checks that a package installed by an older
+// googet with only UnpackDir saved has its cached package at <UnpackDir>.goo,
+// which is extracted back into UnpackDir for the uninstall script. After a
+// successful removal, the package, the extraction directory and the DB entry
+// are gone.
+func TestUninstallPkgUnpackDirFallback(t *testing.T) {
+	cache := t.TempDir()
+	unpack := filepath.Join(cache, "foo.noarch.1.0.0@1")
+	writeGoo(t, unpack+".goo", map[string]string{"uninstall.sh": "#!/bin/sh\n"})
+	f := newRemoveFixture(t, goolib.PkgSpec{Uninstall: goolib.ExecFile{Path: "uninstall.sh"}}, func(ps *client.PackageState) {
+		ps.LocalPath = ""
+		ps.UnpackDir = unpack
+		ps.Checksum = ""
+	})
+	ran := false
+	stubUninstall(t, func(dir string, ps *client.PackageState) error {
+		ran = true
+		if dir != unpack {
+			t.Errorf("uninstall directory = %s, want UnpackDir %s", dir, unpack)
+		}
+		if !exists(t, filepath.Join(dir, "uninstall.sh")) {
+			t.Errorf("uninstall.sh not extracted into %s", dir)
+		}
+		return nil
+	})
+	if err := f.uninstall(t.Context(), RunUninstaller); err != nil {
+		t.Fatalf("uninstallPkg: %v", err)
+	}
+	if !ran {
+		t.Fatal("uninstall command did not run")
+	}
+	f.checkNoRequests(t)
+	f.checkRemoved(t)
+	if left := dirNames(t, cache); len(left) != 0 {
+		t.Errorf("cache dir holds %v, want nothing", left)
 	}
 }

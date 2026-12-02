@@ -50,7 +50,7 @@ func (cmd *removeCmd) Usage() string {
 func (cmd *removeCmd) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&cmd.dbOnly, "db_only", false, "only make changes to DB, don't perform uninstall system actions")
 	f.BoolVar(&cmd.dryRun, "dry_run", false, "show what would be removed but do not remove")
-	f.BoolVar(&cmd.skipUninstaller, "skip_uninstaller", false, "remove installed files and the DB entry without running the package's uninstall command, so the package is not downloaded again")
+	f.BoolVar(&cmd.skipUninstaller, "skip_uninstaller", false, "remove installed files and the DB entry without running the package's uninstall command, so the package is not downloaded again; software the uninstall command would remove stays installed but untracked")
 }
 
 // mode returns the removal mode the flags select.
@@ -68,12 +68,14 @@ func (cmd *removeCmd) mode() (remove.Mode, error) {
 
 // unavailableHint returns advice for removing arg when err shows that an
 // uninstall command needs a package that can't be downloaded, or "" if it
-// doesn't. The package may be arg itself or one that depends on it.
+// doesn't. The package may be arg itself or one that depends on it. Only
+// permanent failures, such as a package missing from the repo, match
+// remove.ErrPackageUnavailable; a cancelled run or a network error doesn't.
 func unavailableHint(arg string, err error) string {
 	if !errors.Is(err, remove.ErrPackageUnavailable) {
 		return ""
 	}
-	return fmt.Sprintf("To remove %s without running uninstall commands, run 'googet remove -skip_uninstaller %s'. This also skips the uninstall commands of the packages that depend on it, which are removed with it.", arg, arg)
+	return fmt.Sprintf("To remove %s without running uninstall commands, run 'googet remove -skip_uninstaller %s'. Software that those commands would remove stays installed but is no longer tracked by googet. This also skips the uninstall commands of the packages that depend on it, which are removed with it.", arg, arg)
 }
 
 func (cmd *removeCmd) Execute(ctx context.Context, flags *flag.FlagSet, _ ...interface{}) subcommands.ExitStatus {
