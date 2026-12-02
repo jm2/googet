@@ -103,7 +103,8 @@ including on a locked console or a disconnected RDP session; it logs the dialog
 and warns about the inactivity instead. A command that shows a dialog nobody
 can answer, as when googet runs as a service, and does no I/O, writes no output
 and starts no processes for `inactivitytimeout` is handled the same way as
-inactivity, even if it uses CPU time.
+inactivity, even if it uses CPU time. `monitor` also logs when such a dialog
+goes away or the command does I/O again.
 
 ## Repo file
 

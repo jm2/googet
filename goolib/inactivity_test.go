@@ -264,23 +264,31 @@ func TestNewWatch(t *testing.T) {
 		activity     func() (uint64, uint64, error)
 		limit        time.Duration
 		mode         string
+		dialogGrace  time.Duration
 		wantNil      bool
 		wantLimit    time.Duration
 		wantInterval time.Duration
+		wantGrace    time.Duration
 		wantMonitor  bool
 	}{
-		{name: "enforce", activity: activity, limit: 5 * time.Minute, mode: InactivityEnforce, wantLimit: 5 * time.Minute, wantInterval: 10 * time.Second},
-		{name: "monitor", activity: activity, limit: 5 * time.Minute, mode: InactivityMonitor, wantLimit: 5 * time.Minute, wantInterval: 10 * time.Second, wantMonitor: true},
-		{name: "unknown mode", activity: activity, limit: 5 * time.Minute, mode: "bogus", wantLimit: 5 * time.Minute, wantInterval: 10 * time.Second, wantMonitor: true},
-		{name: "empty mode", activity: activity, limit: 5 * time.Minute, mode: "", wantLimit: 5 * time.Minute, wantInterval: 10 * time.Second, wantMonitor: true},
-		{name: "mixed case enforce", activity: activity, limit: 5 * time.Minute, mode: "Enforce", wantLimit: 5 * time.Minute, wantInterval: 10 * time.Second, wantMonitor: true},
-		{name: "short limit", activity: activity, limit: 10 * time.Second, mode: InactivityEnforce, wantLimit: time.Minute, wantInterval: 10 * time.Second},
+		{name: "enforce", activity: activity, limit: 5 * time.Minute, mode: InactivityEnforce, wantLimit: 5 * time.Minute, wantGrace: 5 * time.Minute, wantInterval: 10 * time.Second},
+		{name: "monitor", activity: activity, limit: 5 * time.Minute, mode: InactivityMonitor, wantLimit: 5 * time.Minute, wantGrace: 5 * time.Minute, wantInterval: 10 * time.Second, wantMonitor: true},
+		{name: "unknown mode", activity: activity, limit: 5 * time.Minute, mode: "bogus", wantLimit: 5 * time.Minute, wantGrace: 5 * time.Minute, wantInterval: 10 * time.Second, wantMonitor: true},
+		{name: "empty mode", activity: activity, limit: 5 * time.Minute, mode: "", wantLimit: 5 * time.Minute, wantGrace: 5 * time.Minute, wantInterval: 10 * time.Second, wantMonitor: true},
+		{name: "mixed case enforce", activity: activity, limit: 5 * time.Minute, mode: "Enforce", wantLimit: 5 * time.Minute, wantGrace: 5 * time.Minute, wantInterval: 10 * time.Second, wantMonitor: true},
+		{name: "short limit", activity: activity, limit: 10 * time.Second, mode: InactivityEnforce, wantLimit: time.Minute, wantGrace: time.Minute, wantInterval: 10 * time.Second},
+		// Without an override, the grace follows the effective limit.
+		{name: "long limit", activity: activity, limit: 10 * time.Minute, mode: InactivityEnforce, wantLimit: 10 * time.Minute, wantGrace: 10 * time.Minute, wantInterval: 10 * time.Second},
+		{name: "dialogGrace override", activity: activity, limit: 10 * time.Minute, mode: InactivityEnforce, dialogGrace: 20 * time.Second, wantLimit: 10 * time.Minute, wantGrace: 20 * time.Second, wantInterval: 10 * time.Second},
 		{name: "off", activity: activity, limit: 5 * time.Minute, mode: InactivityOff, wantNil: true},
 		{name: "zero limit", activity: activity, limit: 0, mode: InactivityEnforce, wantNil: true},
 		{name: "negative limit", activity: activity, limit: -time.Second, mode: InactivityEnforce, wantNil: true},
 		{name: "no activity counter", limit: 5 * time.Minute, mode: InactivityEnforce, wantNil: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			orig := dialogGrace
+			t.Cleanup(func() { dialogGrace = orig })
+			dialogGrace = tt.dialogGrace
 			w := newWatch(tt.activity, &byteCounter{}, tt.limit, tt.mode)
 			if tt.wantNil {
 				if w != nil {
@@ -291,9 +299,9 @@ func TestNewWatch(t *testing.T) {
 			if w == nil {
 				t.Fatal("newWatch() = nil, want a watch")
 			}
-			if w.limit != tt.wantLimit || w.interval != tt.wantInterval || w.monitor != tt.wantMonitor {
-				t.Errorf("newWatch() limit, interval, monitor = %v, %v, %v, want %v, %v, %v",
-					w.limit, w.interval, w.monitor, tt.wantLimit, tt.wantInterval, tt.wantMonitor)
+			if w.limit != tt.wantLimit || w.interval != tt.wantInterval || w.grace != tt.wantGrace || w.monitor != tt.wantMonitor {
+				t.Errorf("newWatch() limit, interval, grace, monitor = %v, %v, %v, %v, want %v, %v, %v, %v",
+					w.limit, w.interval, w.grace, w.monitor, tt.wantLimit, tt.wantInterval, tt.wantGrace, tt.wantMonitor)
 			}
 		})
 	}
@@ -476,7 +484,7 @@ func TestWatchStateStep(t *testing.T) {
 			before:  watchState{lastCPU: 42, lastIO: 42, dialogStretch: dialogStretch{dialogSeen: 5}},
 			obs:     observation{cpu: 43, io: 42, title: "Setup", dialog: true, unattended: true},
 			want:    []string{`warn: fake has shown "Setup" for 1m0s with nobody to answer it; it would have been killed with inactivitymode enforce`},
-			after:   watchState{lastCPU: 43, lastIO: 42, dialogStretch: dialogStretch{dialogSeen: 6, dialogHandled: true}},
+			after:   watchState{lastCPU: 43, lastIO: 42, dialogStretch: dialogStretch{dialogSeen: 6, dialogHandled: true, dialogWarned: true, warnedTitle: "Setup"}},
 		},
 		{
 			name:    "monitor at the dialog grace after exit",
@@ -484,6 +492,40 @@ func TestWatchStateStep(t *testing.T) {
 			before:  watchState{lastCPU: 42, lastIO: 42, dialogStretch: dialogStretch{dialogSeen: 5}},
 			obs:     observation{cpu: 43, io: 42, title: "Setup", dialog: true, unattended: true, exited: true},
 			after:   watchState{lastCPU: 43, lastIO: 42, dialogStretch: dialogStretch{dialogSeen: 6}},
+		},
+		{
+			// Monitor mode logs when a dialog it warned about goes away, so
+			// that the logs show which ones enforce would have killed.
+			name:    "warned dialog closed",
+			monitor: true,
+			before:  watchState{lastCPU: 42, lastIO: 42, dialogStretch: dialogStretch{dialogSeen: 8, dialogHandled: true, dialogWarned: true, warnedTitle: "Setup"}},
+			obs:     observation{cpu: 43, io: 42, unattended: true},
+			want:    []string{`resume: fake no longer shows "Setup" after 1m20s with nobody to answer it`},
+			after:   watchState{lastCPU: 43, lastIO: 42},
+		},
+		{
+			name:    "warned dialog with I/O",
+			monitor: true,
+			before:  watchState{lastCPU: 42, lastIO: 42, dialogStretch: dialogStretch{dialogSeen: 8, dialogHandled: true, dialogWarned: true, warnedTitle: "Setup"}},
+			obs:     observation{cpu: 42, io: 43, title: "Setup", dialog: true, unattended: true},
+			want:    []string{`resume: fake did I/O again after showing "Setup" for 1m20s with nobody to answer it`},
+			after:   watchState{lastCPU: 42, lastIO: 43},
+		},
+		{
+			// A failed sample ends the stretch but is not reported as I/O.
+			name:    "warned dialog with an unreadable sample",
+			monitor: true,
+			before:  watchState{lastCPU: 42, lastIO: 42, unreadable: true, dialogStretch: dialogStretch{dialogSeen: 8, dialogHandled: true, dialogWarned: true, warnedTitle: "Setup"}},
+			obs:     observation{err: unreadable, title: "Setup", dialog: true, unattended: true},
+			after:   watchState{unreadable: true},
+		},
+		{
+			name:    "warned dialog closed with an unreadable sample",
+			monitor: true,
+			before:  watchState{lastCPU: 42, lastIO: 42, unreadable: true, dialogStretch: dialogStretch{dialogSeen: 8, dialogHandled: true, dialogWarned: true, warnedTitle: "Setup"}},
+			obs:     observation{err: unreadable, unattended: true},
+			want:    []string{`resume: fake no longer shows "Setup" after 1m20s with nobody to answer it`},
+			after:   watchState{unreadable: true},
 		},
 		{
 			name:   "dialog with I/O",
@@ -508,7 +550,7 @@ func TestWatchStateStep(t *testing.T) {
 				`warn: fake has shown "Setup" for 1m0s with nobody to answer it; it would have been killed with inactivitymode enforce`,
 				"warn: fake has had no activity for 1m0s; it would have been killed with inactivitymode enforce",
 			},
-			after: watchState{lastCPU: 42, lastIO: 42, idle: 6, warned: true, dialogStretch: dialogStretch{dialogSeen: 6, dialogHandled: true}},
+			after: watchState{lastCPU: 42, lastIO: 42, idle: 6, warned: true, dialogStretch: dialogStretch{dialogSeen: 6, dialogHandled: true, dialogWarned: true, warnedTitle: "Setup"}},
 		},
 		{
 			// The dialog came too late to reach its grace before the limit.

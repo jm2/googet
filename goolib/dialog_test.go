@@ -132,11 +132,15 @@ func TestSuperviseMonitorWarnsOncePerDialog(t *testing.T) {
 	}
 	f.dialog.Store(false)
 	f.cpuTick(t, 2)
+	// The end of the warned dialog is logged too.
+	if got := f.warnings.Load(); got != 2 {
+		t.Errorf("supervise() warnings = %d after one dialog went away, want 2", got)
+	}
 	f.dialog.Store(true)
 	// The tick after the grace period makes sure the warning has been handled.
 	f.cpuTick(t, dialogTicks+1)
-	if got := f.warnings.Load(); got != 2 {
-		t.Errorf("supervise() warnings = %d after two dialogs, want 2", got)
+	if got := f.warnings.Load(); got != 3 {
+		t.Errorf("supervise() warnings = %d after two dialogs, want 3", got)
 	}
 	if err := f.finish(t); err != nil {
 		t.Errorf("supervise() = %v, want nil", err)

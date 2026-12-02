@@ -411,8 +411,8 @@ const (
 	actWarn action = iota
 	// actInfo logs an informational message.
 	actInfo
-	// actResume logs a warning that activity resumed after a stretch that was
-	// warned about.
+	// actResume logs a warning that activity resumed, or that a dialog went
+	// away, after a stretch that was warned about.
 	actResume
 	// actKill kills the command, which then fails with the decision's error.
 	actKill
@@ -446,11 +446,14 @@ type watchState struct {
 }
 
 // dialogStretch tracks a dialog across ticks: the number of ticks in a row
-// that saw it without I/O, whether it was acted on, and whether a user could
-// answer it on the last tick.
+// that saw it without I/O, whether it was acted on, whether a user could
+// answer it on the last tick, and the title of the dialog monitor mode warned
+// about, if it did.
 type dialogStretch struct {
 	dialogSeen                   int
 	dialogHandled, wasAnswerable bool
+	dialogWarned                 bool
+	warnedTitle                  string
 }
 
 // step updates s with the observation of one tick and returns what supervise
@@ -480,7 +483,18 @@ func (s *watchState) step(o observation) []decision {
 	if o.dialog && !ioChanged {
 		s.dialogSeen++
 	} else {
-		s.dialogSeen, s.dialogHandled = 0, false
+		// Logging the end of a warned stretch tells which dialogs enforce
+		// would have killed although they went away on their own. A failed
+		// sample is not known to be I/O.
+		shown := time.Duration(s.dialogSeen) * s.w.interval
+		switch {
+		case !s.dialogWarned:
+		case !o.dialog:
+			ds = append(ds, decision{action: actResume, format: "%s no longer shows %q after %v with nobody to answer it", args: []any{s.name, s.warnedTitle, shown}})
+		case o.err == nil:
+			ds = append(ds, decision{action: actResume, format: "%s did I/O again after showing %q for %v with nobody to answer it", args: []any{s.name, s.warnedTitle, shown}})
+		}
+		s.dialogStretch = dialogStretch{wasAnswerable: s.wasAnswerable}
 	}
 	if !s.dialogHandled && time.Duration(s.dialogSeen)*s.w.interval >= s.w.grace && !o.exited {
 		s.dialogHandled = true
@@ -491,6 +505,7 @@ func (s *watchState) step(o observation) []decision {
 			return append(ds, decision{action: actKill, err: ErrDialog, format: "%s was killed after showing a dialog for %v: %q", args: []any{s.name, s.w.grace, o.title}})
 		default:
 			ds = append(ds, decision{action: actWarn, format: "%s has shown %q for %v with nobody to answer it; it would have been killed with inactivitymode %s", args: []any{s.name, o.title, s.w.grace, InactivityEnforce}})
+			s.dialogWarned, s.warnedTitle = true, o.title
 		}
 	}
 	if active {

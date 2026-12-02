@@ -236,8 +236,8 @@ func TestRunCtrlBreakAfterExit(t *testing.T) {
 	}
 }
 
-// dialogTitle is the title of the windows the "dialog" and
-// "hidden-helper-window" helpers create.
+// dialogTitle is the title of the windows the "dialog", "hidden-helper-window"
+// and "hidden-modal-dialog" helpers create.
 const dialogTitle = "googet test dialog"
 
 // platformHelper runs the Windows-only helperEnv modes, which exit; it returns
@@ -267,15 +267,20 @@ func platformHelper(mode string) {
 		}()
 		windows.MessageBox(0, s, s, windows.MB_OK)
 		os.Exit(0)
-	case "hidden-helper-window":
-		// Create a standard dialog window without WS_VISIBLE or
-		// WS_EX_DLGMODALFRAME, like the hidden helper windows of .NET and GDI+,
-		// and keep it, which needs no message loop. It is not a dialog, even
-		// when nobody can answer one.
+	case "hidden-helper-window", "hidden-modal-dialog":
+		// Create a standard dialog window without WS_VISIBLE and keep it,
+		// which needs no message loop. Without WS_EX_DLGMODALFRAME it is like
+		// the hidden helper windows of .NET and GDI+, and not a dialog even
+		// when nobody can answer one. With it, it is like the MessageBox
+		// windows of session 0 on Windows 11, a dialog when nobody can answer.
 		runtime.LockOSThread()
+		var exStyle uintptr
+		if mode == "hidden-modal-dialog" {
+			exStyle = wsExDlgModalFrame
+		}
 		class, _ := windows.UTF16PtrFromString(dialogClass)
 		hwnd, _, err := windows.NewLazySystemDLL("user32.dll").NewProc("CreateWindowExW").Call(
-			0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(s)), 0, 0, 0, 0, 0, 0, 0, 0, 0)
+			exStyle, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(s)), 0, 0, 0, 0, 0, 0, 0, 0, 0)
 		if hwnd == 0 {
 			fmt.Fprintf(os.Stderr, "CreateWindowExW failed: %v\n", err)
 			os.Exit(1)
@@ -328,6 +333,8 @@ func TestRunDialog(t *testing.T) {
 		// A hidden helper window is not a dialog, so six idle ticks after
 		// CreateWindowExW reach InactivityTimeout instead.
 		{"hidden-helper-window", ErrInactive},
+		// A hidden one with WS_EX_DLGMODALFRAME is, since nobody can answer.
+		{"hidden-modal-dialog", ErrDialog},
 	} {
 		t.Run(tt.mode, func(t *testing.T) {
 			err := Run(helperCmd(tt.mode), nil, io.Discard)
@@ -342,7 +349,17 @@ func TestRunDialog(t *testing.T) {
 }
 
 func TestUnattended(t *testing.T) {
-	if _, err := unattended(); err != nil {
-		t.Errorf("unattended() error = %v, want nil", err)
+	got, err := unattended()
+	if err != nil {
+		t.Fatalf("unattended() error = %v, want nil", err)
+	}
+	// Outside session 0 the result depends on the window station, which the
+	// test does not control.
+	var session uint32
+	if err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &session); err != nil {
+		t.Fatalf("ProcessIdToSessionId() error = %v", err)
+	}
+	if session == 0 && !got {
+		t.Errorf("unattended() = false in session 0, want true")
 	}
 }
