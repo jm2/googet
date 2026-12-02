@@ -274,9 +274,11 @@ func runContained(c *exec.Cmd, timeout time.Duration) (err error) {
 	}
 	// Kill the command itself too, in case killing its tree missed it (for
 	// example if terminating the job failed), so that waiting stays bounded.
-	killTree := p.kill
-	p.kill = func() error {
-		err := killTree()
+	// Copy *p rather than mutating p.kill, which startContained's signal relay
+	// may read concurrently.
+	supervised := *p
+	supervised.kill = func() error {
+		err := p.kill()
 		if kerr := c.Process.Kill(); kerr != nil && !errors.Is(kerr, os.ErrProcessDone) && !p.exited() {
 			err = errors.Join(err, kerr)
 		}
@@ -284,7 +286,7 @@ func runContained(c *exec.Cmd, timeout time.Duration) (err error) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- c.Wait() }()
-	return supervise(c.Path, done, p, timeout, newWatch(p.activity, &out, InactivityTimeout, InactivityMode))
+	return supervise(c.Path, done, &supervised, timeout, newWatch(p.activity, &out, InactivityTimeout, InactivityMode))
 }
 
 // supervise returns the result of waiting for the command, received from done.

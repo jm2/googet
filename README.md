@@ -92,7 +92,9 @@ case-sensitive. Work done outside the job does not count: by the Windows
 Installer service for msiexec or wusa, by descendants that break away from the
 job, and by services, WMI or scheduled tasks the command hands work to. A
 command waiting for such work looks inactive, so `enforce` kills it while that
-work carries on; use `enforce` only for installers that avoid it.
+work carries on; use `enforce` only for installers that avoid it. goopack build
+steps on Windows also run with these defaults and have no setting for them, so
+they can log the same `monitor` warnings.
 
 ## Repo file
 

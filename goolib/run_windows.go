@@ -86,7 +86,9 @@ func startContained(c *exec.Cmd, sigs *signalRelay) (*contained, error) {
 		}
 	}
 	// Each event kills again, in case an earlier kill failed or left a process
-	// holding the output open.
+	// holding the output open. Capture p.kill before starting the relay so the
+	// signal goroutine never reads mutable fields of p.
+	kill := p.kill
 	sigs.relay(func(_ os.Signal, acted bool) bool {
 		// Descendants that outlive c keep running, unless an earlier event
 		// already interrupted c or this event itself ended c as a console
@@ -95,7 +97,7 @@ func startContained(c *exec.Cmd, sigs *signalRelay) (*contained, error) {
 		if !acted && exited() && (windows.GetExitCodeProcess(proc, &code) != nil || code != statusControlCExit) {
 			return false
 		}
-		if err := p.kill(); err != nil {
+		if err := kill(); err != nil {
 			logger.Errorf("Failed to kill %s after Ctrl-C: %v", c.Path, err)
 		}
 		return true
