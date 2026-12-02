@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -83,7 +82,7 @@ func startContained(c *exec.Cmd, sigs *signalRelay) (*contained, error) {
 		logger.Warningf("Running %s without a job object, so only it will be killed on timeout or Ctrl-C and inactivity is not watched: %v", c.Path, jobErr)
 	} else {
 		p.kill = func() error { return windows.TerminateJobObject(job, 1) }
-		p.activity = addActivity(func() (uint64, uint64, error) { return jobActivity(job) }, serviceActivity)
+		p.activity = addActivity(func() (uint64, uint64, error) { return jobActivity(job) }, newServiceActivity(c.Path))
 		p.dialog = func(unattended bool) (string, bool) { return jobDialog(job, unattended) }
 		closeJob = func() {
 			if err := setJobLimits(job, windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK); err != nil {
@@ -159,55 +158,91 @@ func ioTotal(c windows.IO_COUNTERS) uint64 {
 		c.ReadTransferCount + c.WriteTransferCount + c.OtherTransferCount
 }
 
-// serviceImages are the image names of the Windows Installer service, which
-// runs custom actions as msiexec.exe too, and of servicing. Tests replace it.
-// The README lists these names; keep it in sync.
-var serviceImages = []string{"msiexec.exe", "TrustedInstaller.exe", "TiWorker.exe"}
-
 // procGetProcessIoCounters is loaded by hand because x/sys/windows has no
 // wrapper for GetProcessIoCounters.
 var procGetProcessIoCounters = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessIoCounters")
 
-// serviceActivity returns the CPU time of the processes named in
-// serviceImages and of the processes they start, transitively, and the sum of
-// their I/O counts and their number, skipping googet itself, stale parent
-// links, exited processes and processes it cannot open. Processes come and go,
-// so the sums can also shrink.
-func serviceActivity() (cpu, io uint64, err error) {
+// windowsDir returns the Windows directory of the system, which unlike
+// GetWindowsDirectory and %SystemRoot% is the same for every user and session.
+// Tests replace it.
+var windowsDir = windows.GetSystemWindowsDirectory
+
+// newServiceActivity returns an activity func that reads the CPU time of the
+// Windows Installer and servicing processes that isServiceImage accepts and of
+// the processes they start, transitively, and the sum of their I/O counts and
+// their number, while Run runs the command name. It skips googet itself, stale
+// parent links, processes created after the snapshot, exited processes and
+// processes it cannot open. A process named like one of those service
+// processes counts as one only if its image path, read from the same handle as
+// its times, is in the right directory; if that path cannot be read, it does
+// not, and the first such failure is logged. Processes come and go, so the
+// sums can also shrink.
+func newServiceActivity(name string) func() (cpu, io uint64, err error) {
+	return newServiceActivityWithWarn(name, logger.Warningf)
+}
+
+// newServiceActivityWithWarn is newServiceActivity with a replaceable warning
+// logger for tests.
+func newServiceActivityWithWarn(name string, warn func(format string, v ...any)) func() (cpu, io uint64, err error) {
+	warnOnce := onceWarn(warn)
+	return func() (uint64, uint64, error) {
+		return serviceActivity(name, warnOnce)
+	}
+}
+
+// serviceActivity is the activity func of newServiceActivity, which logs with
+// warnOnce.
+func serviceActivity(name string, warnOnce func(format string, v ...any)) (cpu, io uint64, err error) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer windows.CloseHandle(snap)
+	// Every process in the snapshot was created before this.
+	var now windows.Filetime
+	windows.GetSystemTimeAsFileTime(&now)
 	self := windows.GetCurrentProcessId()
-	var roots []uint32
+	var candidates []uint32
 	children := map[uint32][]uint32{}
 	e := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
 		children[e.ParentProcessID] = append(children[e.ParentProcessID], e.ProcessID)
-		name := windows.UTF16ToString(e.ExeFile[:])
-		if slices.ContainsFunc(serviceImages, func(s string) bool { return strings.EqualFold(s, name) }) {
-			roots = append(roots, e.ProcessID)
+		if _, ok := serviceImages[strings.ToLower(windows.UTF16ToString(e.ExeFile[:]))]; ok {
+			candidates = append(candidates, e.ProcessID)
 		}
 	}
 	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
 		return 0, 0, err
 	}
-	cpu, io = walkServiceTree(roots, children, self, processActivity)
+	if len(candidates) == 0 {
+		return 0, 0, nil
+	}
+	windir, werr := windowsDir()
+	if werr != nil {
+		warnOnce("Cannot read the Windows directory, so no Windows Installer or servicing work counts as activity of %s: %v", name, werr)
+		return 0, 0, nil
+	}
+	isRoot := serviceRootMatcher(name, windir, serviceImages, warnOnce)
+	cpu, io = walkServiceTree(candidates, children, self, filetimeTicks(now), processActivity, isRoot)
 	return cpu, io, nil
 }
 
-// processActivity returns the creation time, CPU time and I/O count of process
-// pid, and whether it is still running and its times could be read.
-func processActivity(pid uint32) (created, cpu, io uint64, ok bool) {
+// processActivity returns the creation time, CPU time, I/O count and image
+// path of process pid, all read from one handle, and whether it is still
+// running and its times could be read.
+func processActivity(pid uint32) procSample {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return 0, 0, 0, false
+		// A process that no longer exists fails with ERROR_INVALID_PARAMETER.
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			return procSample{}
+		}
+		return procSample{imageErr: err}
 	}
 	defer windows.CloseHandle(h)
 	var ctime, exited, kernel, user windows.Filetime
 	if windows.GetProcessTimes(h, &ctime, &exited, &kernel, &user) != nil {
-		return 0, 0, 0, false
+		return procSample{}
 	}
 	// OpenProcess and GetProcessTimes still succeed on an exited process while
 	// any handle to it remains open, and exited is undefined while running.
@@ -216,17 +251,36 @@ func processActivity(pid uint32) (created, cpu, io uint64, ok bool) {
 	// processes); an exit code of STATUS_PENDING (259) only errs toward active.
 	var code uint32
 	if windows.GetExitCodeProcess(h, &code) != nil || code != uint32(windows.STATUS_PENDING) {
-		return 0, 0, 0, false
+		return procSample{}
 	}
-	cpu = filetimeTicks(kernel) + filetimeTicks(user)
+	var s procSample
+	s.image, s.imageErr = processImage(h)
+	s.cpu = filetimeTicks(kernel) + filetimeTicks(user)
 	var c windows.IO_COUNTERS
 	// ok depends only on GetProcessTimes and GetExitCodeProcess so a running
-	// process whose I/O counters cannot be read still bridges its descendants
-	// and counts CPU and PID.
+	// process whose I/O counters or image cannot be read still bridges its
+	// descendants and counts CPU and PID.
 	if r, _, _ := procGetProcessIoCounters.Call(uintptr(h), uintptr(unsafe.Pointer(&c))); r != 0 {
-		io = ioTotal(c)
+		s.io = ioTotal(c)
 	}
-	return filetimeTicks(ctime), cpu, io, true
+	s.created, s.ok = filetimeTicks(ctime), true
+	return s
+}
+
+// processImage returns the Win32 path of the image of the process h refers to.
+func processImage(h windows.Handle) (string, error) {
+	// Paths can be longer than MAX_PATH, up to 32767 characters.
+	for n := uint32(windows.MAX_PATH); ; n *= 4 {
+		buf := make([]uint16, n)
+		size := n
+		err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size)
+		if err == nil {
+			return windows.UTF16ToString(buf[:size]), nil
+		}
+		if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) || n >= 32768 {
+			return "", err
+		}
+	}
 }
 
 // filetimeTicks returns the 100ns ticks stored in a Filetime.

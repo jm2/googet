@@ -376,34 +376,40 @@ func TestRunDialog(t *testing.T) {
 	}
 }
 
-// helperCopyCmd is like helperCmd but runs a copy of the test binary exe
-// named name, so that its processes can be told apart from the test's.
-func helperCopyCmd(t *testing.T, exe, name, mode string) *exec.Cmd {
+// helperCopyCmd is like helperCmd but runs a copy of the test binary exe at
+// path, so that its processes can be told apart from the test's.
+func helperCopyCmd(t *testing.T, exe, path, mode string) *exec.Cmd {
 	t.Helper()
 	b, err := os.ReadFile(exe)
 	if err != nil {
 		t.Fatalf("os.ReadFile(%q) error = %v", exe, err)
 	}
-	p := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(p, b, 0755); err != nil {
-		t.Fatalf("os.WriteFile(%q) error = %v", p, err)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) error = %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, b, 0755); err != nil {
+		t.Fatalf("os.WriteFile(%q) error = %v", path, err)
 	}
 	c := helperCmd(mode)
-	c.Path, c.Args[0] = p, p
+	c.Path, c.Args[0] = path, path
 	return c
 }
 
 func TestRunServiceActivity(t *testing.T) {
 	const limit = spinFor / 6
-	ignoreServices(t)
-	origTimeout, origLimit, origMode := Timeout, InactivityTimeout, InactivityMode
+	origTimeout, origLimit, origMode, origWindir := Timeout, InactivityTimeout, InactivityMode, windowsDir
 	origMinInactivity, origMinInterval := minInactivity, minInterval
 	t.Cleanup(func() {
-		Timeout, InactivityTimeout, InactivityMode = origTimeout, origLimit, origMode
+		Timeout, InactivityTimeout, InactivityMode, windowsDir = origTimeout, origLimit, origMode, origWindir
 		minInactivity, minInterval = origMinInactivity, origMinInterval
 	})
 	InactivityTimeout, InactivityMode = limit, InactivityEnforce
 	minInactivity, minInterval = 0, 100*time.Millisecond
+	// Copies of the test binary in a fake Windows directory play the service
+	// processes. Real ones on the machine are outside it, so they do not count.
+	// Placing windir inside t.TempDir keeps ..\msiexec.exe inside the test dir.
+	windir := filepath.Join(t.TempDir(), "Windows")
+	windowsDir = func() (string, error) { return windir, nil }
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable() error = %v", err)
@@ -412,18 +418,30 @@ func TestRunServiceActivity(t *testing.T) {
 		name, image, mode string
 		// wantChildPID is set for a helper that prints the PID of its child.
 		wantChildPID bool
+		// wantErr is ErrTimeout if the helper counts as activity, so that
+		// only the hard timeout ends the command, and ErrInactive if not.
+		wantErr error
 	}{
 		// The spinner runs outside the job, like the Windows Installer
-		// service, and uses CPU for longer than the timeout.
-		{"service process", "googet-svc-spin.exe", "spin", false},
+		// service, and uses CPU for longer than the timeout. Matching ignores
+		// case.
+		{"service process", `System32\MSIEXEC.EXE`, "spin", false, ErrTimeout},
+		{"WOW64 service process", `SysWOW64\msiexec.exe`, "spin", false, ErrTimeout},
+		{"servicing worker", `WinSxS\amd64_component\TiWorker.exe`, "spin", false, ErrTimeout},
 		// The spinner, named like the test binary, is started by a service
 		// process, as a custom action is.
-		{"descendant", "googet-svc-parent.exe", "spawn-spin", true},
+		{"descendant", `servicing\TrustedInstaller.exe`, "spawn-spin", true, ErrTimeout},
+		// A spinner with a service name but elsewhere is not a service
+		// process.
+		{"service name in another directory", `Temp\msiexec.exe`, "spin", false, ErrInactive},
+		{"service name in a subdirectory", `System32\spool\drivers\color\msiexec.exe`, "spin", false, ErrInactive},
+		{"service name too deep", `WinSxS\a\b\TiWorker.exe`, "spin", false, ErrInactive},
+		{"service name outside the Windows directory", `..\msiexec.exe`, "spin", false, ErrInactive},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			origSubTimeout, origImages := Timeout, serviceImages
-			t.Cleanup(func() { Timeout, serviceImages = origSubTimeout, origImages })
-			c := helperCopyCmd(t, exe, tt.image, tt.mode)
+			origSubTimeout := Timeout
+			t.Cleanup(func() { Timeout = origSubTimeout })
+			c := helperCopyCmd(t, exe, filepath.Join(windir, tt.image), tt.mode)
 			c.Env = append(c.Env, childEnv+"="+exe)
 			var out io.Reader
 			if tt.wantChildPID {
@@ -455,23 +473,17 @@ func TestRunServiceActivity(t *testing.T) {
 					childProc.Wait()
 				})
 			}
-			// Matching ignores case. The hard timeout ends a command that is
-			// never found inactive.
-			Timeout, serviceImages = 3*limit, []string{strings.ToUpper(tt.image)}
-			if err := Run(helperCmd("sleep"), nil, io.Discard); !errors.Is(err, ErrTimeout) {
-				t.Errorf("Run(sleep helper) with a busy %s error = %v, want %v", tt.name, err, ErrTimeout)
+			// The hard timeout ends a command that is never found inactive,
+			// and inactivity ends one long before it otherwise.
+			Timeout = 3 * limit
+			if tt.wantErr == ErrInactive {
+				Timeout = 12 * limit
+			}
+			if err := Run(helperCmd("sleep"), nil, io.Discard); !errors.Is(err, tt.wantErr) {
+				t.Errorf("Run(sleep helper) with a busy %s error = %v, want %v", tt.name, err, tt.wantErr)
 			}
 		})
 	}
-	t.Run("no matching service", func(t *testing.T) {
-		origSubTimeout, origImages := Timeout, serviceImages
-		t.Cleanup(func() { Timeout, serviceImages = origSubTimeout, origImages })
-		// Inactivity ends the command long before this longer timeout.
-		Timeout, serviceImages = 12*limit, []string{"no-such-image.exe"}
-		if err := Run(helperCmd("sleep"), nil, io.Discard); !errors.Is(err, ErrInactive) {
-			t.Errorf("Run(sleep helper) without service processes error = %v, want %v", err, ErrInactive)
-		}
-	})
 }
 
 func TestFiletimeTicksAndIOTotal(t *testing.T) {
@@ -494,16 +506,74 @@ func TestFiletimeTicksAndIOTotal(t *testing.T) {
 
 func TestProcessActivity(t *testing.T) {
 	pid := windows.GetCurrentProcessId()
-	created, _, io1, ok := processActivity(pid)
-	if !ok || created == 0 {
-		t.Fatalf("processActivity(%d) = created %d, ok %v, want non-zero and true", pid, created, ok)
+	s1 := processActivity(pid)
+	if !s1.ok || s1.created == 0 {
+		t.Fatalf("processActivity(%d) = %+v, want ok and a non-zero creation time", pid, s1)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() error = %v", err)
+	}
+	if s1.imageErr != nil || !strings.EqualFold(normWinPath(s1.image), normWinPath(exe)) {
+		t.Errorf("processActivity(%d) image = %q, %v, want %q", pid, s1.image, s1.imageErr, exe)
 	}
 	if err := os.WriteFile(filepath.Join(t.TempDir(), "io"), []byte("activity"), 0644); err != nil {
 		t.Fatalf("os.WriteFile() error = %v", err)
 	}
-	_, _, io2, ok := processActivity(pid)
-	if !ok || io2 == 0 || io2 <= io1 {
-		t.Errorf("processActivity(%d) io before/after write = %d -> %d (ok=%v), want positive and growing", pid, io1, io2, ok)
+	s2 := processActivity(pid)
+	if !s2.ok || s2.io == 0 || s2.io <= s1.io {
+		t.Errorf("processActivity(%d) io before/after write = %d -> %d (ok=%v), want positive and growing", pid, s1.io, s2.io, s2.ok)
+	}
+}
+
+func TestWindowsDirServiceImages(t *testing.T) {
+	windir, err := windowsDir()
+	if err != nil {
+		t.Fatalf("windowsDir() error = %v", err)
+	}
+	msiexec := filepath.Join(windir, "System32", "msiexec.exe")
+	if _, err := os.Stat(msiexec); err != nil {
+		t.Fatalf("os.Stat(%q) error = %v", msiexec, err)
+	}
+	if !isServiceImage(serviceImages, msiexec, windir) {
+		t.Errorf("isServiceImage(%q, %q) = false, want true", msiexec, windir)
+	}
+	wow64 := filepath.Join(windir, "SysWOW64", "msiexec.exe")
+	if _, err := os.Stat(wow64); err == nil && !isServiceImage(serviceImages, wow64, windir) {
+		t.Errorf("isServiceImage(%q, %q) = false, want true", wow64, windir)
+	}
+	tempCopy := filepath.Join(os.TempDir(), "msiexec.exe")
+	if isServiceImage(serviceImages, tempCopy, windir) {
+		t.Errorf("isServiceImage(%q, %q) = true, want false", tempCopy, windir)
+	}
+}
+
+func TestServiceActivityWindowsDirError(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() error = %v", err)
+	}
+	c := helperCopyCmd(t, exe, filepath.Join(t.TempDir(), "msiexec.exe"), "sleep")
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start(sleep helper) error = %v", err)
+	}
+	t.Cleanup(func() {
+		c.Process.Kill()
+		c.Wait()
+	})
+	orig := windowsDir
+	t.Cleanup(func() { windowsDir = orig })
+	windowsDir = func() (string, error) { return "", errors.New("windows directory unavailable") }
+	warns := 0
+	sample := newServiceActivityWithWarn("setup.exe", func(string, ...any) { warns++ })
+	for i := 0; i < 2; i++ {
+		cpu, ioCount, err := sample()
+		if cpu != 0 || ioCount != 0 || err != nil {
+			t.Errorf("call %d: newServiceActivityWithWarn() = %d, %d, %v, want 0, 0, nil", i+1, cpu, ioCount, err)
+		}
+	}
+	if warns != 1 {
+		t.Errorf("newServiceActivityWithWarn() warnings = %d, want 1", warns)
 	}
 }
 
@@ -541,12 +611,12 @@ func TestProcessActivityExited(t *testing.T) {
 	if err := c.Wait(); err != nil {
 		t.Fatalf("waiting for true helper: %v", err)
 	}
-	if _, _, _, ok := processActivity(pid); ok {
-		t.Errorf("processActivity(%d) ok = true with open handle to exited process, want false", pid)
+	if s := processActivity(pid); s.ok || s.imageErr != nil {
+		t.Errorf("processActivity(%d) = %+v with open handle to exited process, want ok=false and imageErr=nil", pid, s)
 	}
 	// PID 0 (System Idle Process) deterministically fails OpenProcess without
 	// risking kernel PID reuse after closing the last handle to pid.
-	if _, _, _, ok := processActivity(0); ok {
+	if s := processActivity(0); s.ok {
 		t.Errorf("processActivity(0) ok = true for non-openable PID 0, want false")
 	}
 }

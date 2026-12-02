@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -93,7 +94,10 @@ var ErrInactive = errors.New("command inactive")
 // acting according to InactivityMode. Activity is any output, and any CPU time,
 // I/O or new processes in the command's Job Object or among the Windows
 // Installer and servicing processes, which do the work of msiexec and wusa
-// outside the job, and their descendants. A descendant counts only while its
+// outside the job, and their descendants. Only msiexec.exe directly in
+// System32 or SysWOW64 (or SysArm32), TrustedInstaller.exe directly in
+// servicing and TiWorker.exe one directory below WinSxS, all in the Windows
+// directory, count as such service processes. A descendant counts only while its
 // chain of parents up to such a service process is alive. Those processes are
 // counted whoever they work for, so an unrelated install can hide inactivity,
 // which only errs toward not killing. Zero or negative disables the limit, and
@@ -287,8 +291,8 @@ type contained struct {
 }
 
 // addActivity returns an activity func that sums the counters of a and b and
-// fails if either does. It and walkServiceTree only serve Windows, but have no
-// build tag so that they are tested on every OS.
+// fails if either does. It, walkServiceTree and isServiceImage only serve
+// Windows, but have no build tag so that they are tested on every OS.
 func addActivity(a, b func() (cpu, io uint64, err error)) func() (cpu, io uint64, err error) {
 	return func() (uint64, uint64, error) {
 		cpuA, ioA, errA := a()
@@ -297,23 +301,34 @@ func addActivity(a, b func() (cpu, io uint64, err error)) func() (cpu, io uint64
 	}
 }
 
+// procSample is what walkServiceTree learns about a process: its creation
+// time, CPU time and I/O count, whether it is still running and its times
+// could be read, and its image path, or the error that kept it from being
+// read.
+type procSample struct {
+	created, cpu, io uint64
+	ok               bool
+	image            string
+	imageErr         error
+}
+
 // walkServiceTree sums the CPU time and I/O count (plus one per counted
-// process) of roots and their descendants, excluding self. A child edge from
-// children is followed only when inspect succeeds on both parent and child and
-// the child was created no earlier than the parent, so stale Toolhelp parent
-// IDs left behind after PID reuse do not pull in older processes.
-func walkServiceTree(roots []uint32, children map[uint32][]uint32, self uint32, inspect func(pid uint32) (created, cpu, io uint64, ok bool)) (cpu, io uint64) {
-	type sample struct {
-		created, cpu, io uint64
-		ok               bool
-	}
-	cache := map[uint32]sample{}
-	read := func(pid uint32) sample {
+// process) of the candidates that isRoot accepts and their descendants,
+// excluding self. Processes created after taken, the time of the snapshot
+// children comes from, such as ones that reused a PID since, are skipped. A
+// child edge from children is followed only when inspect succeeds on both
+// parent and child and the child was created no earlier than the parent, so
+// stale Toolhelp parent IDs left behind after PID reuse do not pull in older
+// processes. A candidate that isRoot rejects still counts if it descends from
+// a root. inspect is called at most once per process, so that isRoot and the
+// counts see the same process.
+func walkServiceTree(candidates []uint32, children map[uint32][]uint32, self uint32, taken uint64, inspect func(pid uint32) procSample, isRoot func(pid uint32, s procSample) bool) (cpu, io uint64) {
+	cache := map[uint32]procSample{}
+	read := func(pid uint32) procSample {
 		if s, ok := cache[pid]; ok {
 			return s
 		}
-		created, c, n, ok := inspect(pid)
-		s := sample{created, c, n, ok}
+		s := inspect(pid)
 		cache[pid] = s
 		return s
 	}
@@ -321,10 +336,11 @@ func walkServiceTree(roots []uint32, children map[uint32][]uint32, self uint32, 
 	type edge struct {
 		pid       uint32
 		minCreate uint64
+		root      bool
 	}
 	var todo []edge
-	for _, r := range roots {
-		todo = append(todo, edge{pid: r})
+	for _, r := range candidates {
+		todo = append(todo, edge{pid: r, root: true})
 	}
 	for len(todo) > 0 {
 		e := todo[len(todo)-1]
@@ -333,6 +349,15 @@ func walkServiceTree(roots []uint32, children map[uint32][]uint32, self uint32, 
 			continue
 		}
 		s := read(e.pid)
+		// Check created > taken before isRoot so post-snapshot PIDs never
+		// warn, and check !s.ok after isRoot so OpenProcess errors on a
+		// candidate root (which set imageErr with ok=false) still warn once.
+		if s.ok && s.created > taken {
+			continue
+		}
+		if e.root && !isRoot(e.pid, s) {
+			continue
+		}
 		if !s.ok || s.created < e.minCreate {
 			continue
 		}
@@ -348,11 +373,92 @@ func walkServiceTree(roots []uint32, children map[uint32][]uint32, self uint32, 
 	return cpu, io
 }
 
+// serviceImages maps the lower-case image names of the Windows Installer
+// service, which runs custom actions as msiexec.exe too, and of servicing to
+// the directories that hold them, relative to the Windows directory, with "/"
+// as separator and "*" standing for any one directory. Tests replace it. The
+// README lists these images; keep it in sync.
+var serviceImages = map[string][]string{
+	"msiexec.exe":          {"System32", "SysWOW64", "SysArm32"},
+	"trustedinstaller.exe": {"servicing"},
+	"tiworker.exe":         {"WinSxS/*"},
+}
+
+// isServiceImage reports whether the Windows path image names a file directly
+// in one of the directories that images lists for its name, under the Windows
+// directory windir. Names and directories compare case-insensitively, a
+// directory only matches whole path components, and "*" matches exactly one.
+func isServiceImage(images map[string][]string, image, windir string) bool {
+	image, windir = normWinPath(image), normWinPath(windir)
+	if image == "" || windir == "" {
+		return false
+	}
+	dir, base := path.Split(image)
+	dir = strings.TrimSuffix(dir, "/")
+	if len(dir) <= len(windir) || dir[len(windir)] != '/' || !strings.EqualFold(dir[:len(windir)], windir) {
+		return false
+	}
+	rel := strings.Split(dir[len(windir)+1:], "/")
+	for _, want := range images[strings.ToLower(base)] {
+		if pathMatches(rel, strings.Split(want, "/")) {
+			return true
+		}
+	}
+	return false
+}
+
+// pathMatches reports whether the path components got match want, where "*"
+// matches any one component and others compare case-insensitively.
+func pathMatches(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i, w := range want {
+		if w != "*" && !strings.EqualFold(got[i], w) {
+			return false
+		}
+	}
+	return true
+}
+
+// normWinPath returns the Windows path p with "/" as separator, without a
+// \\?\ prefix, and cleaned, so that Windows paths compare the same way on
+// every OS. It returns "" for "".
+func normWinPath(p string) string {
+	p = strings.TrimPrefix(strings.ReplaceAll(p, `\`, "/"), "//?/")
+	if p == "" {
+		return ""
+	}
+	return path.Clean(p)
+}
+
+// onceWarn returns a wrapper around warn that calls it at most once.
+func onceWarn(warn func(format string, v ...any)) func(format string, v ...any) {
+	var once sync.Once
+	return func(format string, v ...any) {
+		once.Do(func() { warn(format, v...) })
+	}
+}
+
+// serviceRootMatcher returns an isRoot predicate for walkServiceTree that
+// accepts candidates whose image path under windir matches images. If reading
+// a candidate's image path failed, it rejects the candidate and logs the first
+// failure with warnOnce.
+func serviceRootMatcher(name, windir string, images map[string][]string, warnOnce func(format string, v ...any)) func(pid uint32, s procSample) bool {
+	return func(pid uint32, s procSample) bool {
+		if s.imageErr != nil {
+			warnOnce("Cannot read the image path of process %d, so it does not count as a Windows Installer or servicing process for %s: %v", pid, name, s.imageErr)
+			return false
+		}
+		return isServiceImage(images, s.image, windir)
+	}
+}
+
 // runContained starts c with its descendants contained and waits for it,
 // killing them all if c runs longer than a positive timeout or, in enforce
-// mode, goes longer than InactivityTimeout without activity or shows a dialog
-// nobody can answer without doing I/O. If a signal reached the command, the
-// error wraps ErrInterrupted.
+// mode, goes longer than InactivityTimeout without activity or is blocked on a
+// dialog nobody can answer (see ErrDialog). If a signal reached the command,
+// the error wraps ErrInterrupted.
 func runContained(c *exec.Cmd, timeout time.Duration) (err error) {
 	// Output counts as activity. MultiWriter flattens c's writers into these.
 	var out byteCounter
@@ -395,8 +501,8 @@ func runContained(c *exec.Cmd, timeout time.Duration) (err error) {
 
 // supervise returns the result of waiting for the command, received from done.
 // It kills the command through p if it runs longer than a positive timeout or
-// if w is not nil and, in enforce mode, finds it inactive or showing a dialog
-// nobody can answer without doing I/O.
+// if w is not nil and, in enforce mode, finds it inactive or blocked on a
+// dialog nobody can answer (see ErrDialog).
 func supervise(name string, done <-chan error, p *contained, timeout time.Duration, w *watch) error {
 	var deadline, ticks <-chan time.Time
 	if timeout > 0 {
@@ -616,7 +722,8 @@ func (b *byteCounter) Write(p []byte) (int, error) {
 // error if they could not be read. It is called on each tick of ticks, one per
 // interval, and the command is inactive once neither has changed for limit.
 // monitor makes inactivity call warn instead of killing the command. grace is
-// how long a dialog may be shown without I/O before it is acted on. info logs
+// how long the command may meet the stuck-dialog condition of ErrDialog before
+// it is acted on. info logs
 // dialogs that a user can answer. unattended reports whether nobody can answer
 // a dialog; supervise calls it once per tick.
 type watch struct {

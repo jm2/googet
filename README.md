@@ -86,11 +86,14 @@ googet runs no further commands.
 On Windows only, `inactivitytimeout` limits how long such a command may go
 without output or CPU time, I/O or new processes in its job (default `5m`,
 minimum `1m`, `0` disables it); goopack build steps disable it. Since msiexec
-and wusa hand their work to the Windows Installer service and servicing, the
-msiexec.exe, TrustedInstaller.exe and TiWorker.exe processes and the processes
-they start, such as custom actions and nested setups, count too, whatever
+and wusa hand their work to the Windows Installer service and servicing, their
+processes count too: `msiexec.exe` directly in `System32` or `SysWOW64` (or
+`SysArm32`), `TrustedInstaller.exe` directly in `servicing` and `TiWorker.exe`
+one directory below `WinSxS`, all in the Windows directory. So do the
+processes they start, such as custom actions and nested setups, whatever
 install they work for, so an unrelated install can keep a stuck command alive.
-A process started by one of them counts only while its chain of parents up to
+A process with one of those names elsewhere is not treated as one of them. A
+process started by one of them counts only while its chain of parents up to
 that service process is still running. Work by descendants that break away from
 the job or by other services, WMI or scheduled tasks does not count; a command
 waiting for such work looks inactive, so `enforce` kills it while that work
