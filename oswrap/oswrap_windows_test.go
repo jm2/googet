@@ -169,6 +169,33 @@ func TestWriteFileAtomicWhileOpenShared(t *testing.T) {
 	}
 }
 
+// TestWriteFileAtomicPersistentTargetNoRetry checks that WriteFileAtomic
+// fails at once, without the sharing-error retries, when the target is a
+// directory or a read-only file.
+func TestWriteFileAtomicPersistentTargetNoRetry(t *testing.T) {
+	dir := t.TempDir()
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	readOnly := filepath.Join(dir, "read-only")
+	if err := os.WriteFile(readOnly, []byte("old"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(readOnly, 0644) })
+	for _, name := range []string{subdir, readOnly} {
+		start := time.Now()
+		err := WriteFileAtomic(name, []byte("new"), 0644)
+		if err == nil {
+			t.Errorf("WriteFileAtomic(%q) succeeded, want an error", name)
+			continue
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("WriteFileAtomic(%q) took %v before failing with %v; want no retries", name, elapsed, err)
+		}
+	}
+}
+
 func TestIsTransientShareErrorWindows(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
