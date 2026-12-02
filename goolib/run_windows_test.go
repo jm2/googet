@@ -17,6 +17,8 @@ package goolib
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -188,5 +190,47 @@ func TestRunCtrlBreakAfterExit(t *testing.T) {
 	}
 	if ev, err := windows.WaitForSingleObject(gc, 0); err != nil || ev != uint32(windows.WAIT_TIMEOUT) {
 		t.Errorf("grandchild %d was killed by an event that came after the installer exited (wait = %v, %v)", pid, ev, err)
+	}
+}
+
+// platformHelper runs the Windows-only helperEnv modes, which exit; it returns
+// for any other mode.
+func platformHelper(mode string) {
+	switch mode {
+	case "breakaway":
+		// Start a grandchild that leaves the job, as some bootstrappers do,
+		// without inheriting stdout, print its PID and hang.
+		gc := helperCmd("sleep")
+		gc.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_BREAKAWAY_FROM_JOB}
+		if err := gc.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "starting a process outside the job: %v\n", err)
+			os.Exit(2)
+		}
+		fmt.Println(gc.Process.Pid)
+		time.Sleep(10 * time.Minute)
+		os.Exit(0)
+	}
+}
+
+func TestRunBreakawayChild(t *testing.T) {
+	// Outside any job the flag has no effect, but a job around the test that
+	// forbids breakaway, as on some CI runners, would make the helper fail
+	// for reasons unrelated to Run.
+	c := helperCmd("true")
+	c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_BREAKAWAY_FROM_JOB}
+	if err := c.Run(); err != nil {
+		t.Skipf("cannot start a process with CREATE_BREAKAWAY_FROM_JOB from the test: %v", err)
+	}
+	setWaitDelay(t, 200*time.Millisecond)
+	// Without JOB_OBJECT_LIMIT_BREAKAWAY_OK the helper cannot start its
+	// grandchild and exits with code 2 before printing a PID.
+	pid, _, err := runHelper(t, "breakaway", 3*time.Second, nil)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("Run() error = %v, want %v", err, ErrTimeout)
+	}
+	// The grandchild left the job, so killing the job on timeout spares it;
+	// runHelper kills it at the end of the test.
+	if !processAlive(pid) {
+		t.Errorf("grandchild %d, started outside the job, was killed on timeout", pid)
 	}
 }

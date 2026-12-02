@@ -238,6 +238,11 @@ func runContained(c *exec.Cmd, timeout time.Duration) (err error) {
 		if err := kill(); err != nil {
 			logger.Errorf("Failed to kill %s after %v: %v", c.Path, timeout, err)
 		}
+		// Kill the command itself too, in case kill missed it (for example if
+		// terminating the job failed), so that waiting for it stays bounded.
+		if err := c.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && !exited() {
+			logger.Errorf("Failed to kill %s after %v: %v", c.Path, timeout, err)
+		}
 		<-done
 		return fmt.Errorf("%w: %s was killed after %v", ErrTimeout, c.Path, timeout)
 	}

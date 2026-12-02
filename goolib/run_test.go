@@ -39,7 +39,8 @@ import (
 // the same while its grandchild catches SIGHUP; "exit" and "fail" do the same
 // but exit at once with code 0 or 3, and "exit-stubborn" does what "stubborn"
 // does but exits at once with code 0; "sleep", "sleep-stubborn" and
-// "sleep-hup" are the grandchild; "true" exits at once.
+// "sleep-hup" are the grandchild; "true" exits at once; "breakaway" is
+// Windows-only (see platformHelper).
 const helperEnv = "GOOLIB_TEST_HELPER"
 
 // runReturned is printed to stderr by actAsGooget once Run has behaved as
@@ -170,6 +171,11 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	case "true":
 		os.Exit(0)
+	case "":
+	default:
+		platformHelper(mode)
+		fmt.Fprintf(os.Stderr, "unknown %s mode %q\n", helperEnv, mode)
+		os.Exit(2)
 	}
 	os.Exit(m.Run())
 }
@@ -280,13 +286,15 @@ func TestRunNoTimeoutLeavesDescendants(t *testing.T) {
 
 func TestRunTimeoutWhileDrainingOutput(t *testing.T) {
 	// The command exits at once, but the timeout fires while Run still waits
-	// for the grandchild to close the output pipe.
-	setWaitDelay(t, 2*time.Second)
-	pid, elapsed, err := runHelper(t, "exit", time.Second, nil)
+	// for the grandchild to close the output pipe. Both are generous enough
+	// for a loaded or race-enabled runner to start the helper in time.
+	const timeout = 3 * time.Second
+	setWaitDelay(t, 6*time.Second)
+	pid, elapsed, err := runHelper(t, "exit", timeout, nil)
 	if err != nil {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
-	if elapsed < time.Second {
+	if elapsed < timeout {
 		t.Errorf("Run() returned after %v, before the timeout fired", elapsed)
 	}
 	if !processAlive(pid) {

@@ -54,7 +54,9 @@ goopack build steps always use the default.
 
 On Windows the command runs in a job object, so killing googet also kills the
 command and the processes it started. MSI and wusa work done by the Windows
-Installer service runs outside the job and is not killed. The first Ctrl-C or
+Installer service runs outside the job and is not killed. Processes started
+with `CREATE_BREAKAWAY_FROM_JOB` leave the job too, so neither the timeout nor
+killing googet stops them. The first Ctrl-C or
 Ctrl-Break while the command runs kills the job at once, and each later one
 tries again: GUI installers get no console events, and console ones get no
 grace period. googet then runs no
