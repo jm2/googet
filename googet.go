@@ -58,41 +58,53 @@ var (
 	// Optional function to handle flag parsing. If unset, we use flag.Parse.
 	flagParse func()
 
-	// rotateRename and rotateRemove are used by rotateLog so tests can
-	// simulate files that can't be moved or deleted, such as files locked
-	// on Windows.
+	// rotateRename is used by rotateLog so tests can simulate files that
+	// can't be moved, such as files locked on Windows.
 	rotateRename = os.Rename
-	rotateRemove = os.Remove
 )
 
-// logGeneration returns the name of rotated log generation n of logPath. The
-// newest generation, 1, is logPath.old and older ones are logPath.old.2 and up.
-func logGeneration(logPath string, n int) string {
-	if n <= 1 {
-		return logPath + ".old"
+// rotatedLogSuffix follows the log file name in the name of every rotated log
+// generation.
+const rotatedLogSuffix = ".old"
+
+// rotatedLogName returns the name of rotated log generation gen of logPath.
+// The newest generation, 1, is logPath.old and older ones are logPath.old.2
+// and up. It is the only place that names rotated logs; rotatedLogPattern
+// matches every name it returns.
+func rotatedLogName(logPath string, gen int) string {
+	if gen <= 1 {
+		return logPath + rotatedLogSuffix
 	}
-	return fmt.Sprintf("%s.old.%d", logPath, n)
+	return fmt.Sprintf("%s%s.%d", logPath, rotatedLogSuffix, gen)
 }
 
-// rotateLog moves logPath to logPath.old once it reaches maxSize bytes, and
-// keeps up to keep rotated generations (at least one). Each older generation
-// moves up one place and the oldest is deleted. Rotation is best effort: it
-// skips missing generations and continues past files that can't be moved or
-// deleted, such as files locked on Windows. If an older generation can't be
-// moved, a neighboring generation may be overwritten instead; which one
-// depends on whether the platform can rename over a locked file. It never
-// moves the live log onto a logPath.old that is still in place, so if
-// logPath.old can't be moved the live log isn't rotated and the caller keeps
-// appending to it. rotateLog runs before the logger is set up, so it returns
-// any problems as warnings for the caller to log instead of logging them
-// itself.
-func rotateLog(logPath string, maxSize int64, keep int) []error {
+// rotatedLogPattern returns a filepath.Match pattern that matches the name of
+// every rotated generation of the log file named logName, such as
+// googet.log.old* for googet.log. logName must not contain pattern
+// metacharacters, so pass a base name rather than a full path.
+func rotatedLogPattern(logName string) string {
+	return logName + rotatedLogSuffix + "*"
+}
+
+// rotateLog moves logPath to rotatedLogName(logPath, 1) once it reaches
+// maxSize bytes, and keeps up to keep rotated generations (at least one). The
+// generations below the first missing one each move up one place, so a gap is
+// filled rather than the oldest generation deleted. Only when every generation
+// is present does the oldest go: the one below it is renamed over it.
+//
+// Rotation is best effort and never overwrites a generation that hasn't
+// moved. It stops at the first rename that fails, such as for a file locked
+// on Windows, and leaves the remaining files, including the live log, as they
+// are, so no generation is lost and the caller keeps appending to the live
+// log. rotateLog runs before the logger is set up, so it returns any problem
+// as a warning for the caller to log instead of logging it itself.
+func rotateLog(logPath string, maxSize int64, keep int) error {
 	fi, err := os.Stat(logPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return []error{fmt.Errorf("unable to check log file size, not rotating: %v", err)}
+		return fmt.Errorf("unable to check log file size, not rotating: %v", err)
 	}
 	if fi.Size() < maxSize {
 		return nil
@@ -101,26 +113,28 @@ func rotateLog(logPath string, maxSize int64, keep int) []error {
 		keep = 1
 	}
 
-	var warnings []error
-	oldest := logGeneration(logPath, keep)
-	if err := rotateRemove(oldest); err != nil && !os.IsNotExist(err) {
-		warnings = append(warnings, fmt.Errorf("unable to delete old log file %q: %v", oldest, err))
+	// names[0] is the live log and names[n] is generation n.
+	names := []string{logPath}
+	for n := 1; n <= keep; n++ {
+		names = append(names, rotatedLogName(logPath, n))
 	}
-	for n := keep - 1; n >= 1; n-- {
-		src, dst := logGeneration(logPath, n), logGeneration(logPath, n+1)
-		if err := rotateRename(src, dst); err != nil && !os.IsNotExist(err) {
-			warnings = append(warnings, fmt.Errorf("unable to move old log file %q to %q: %v", src, dst, err))
+	free := keep
+	for n := 1; n <= keep; n++ {
+		if _, err := os.Lstat(names[n]); os.IsNotExist(err) {
+			free = n
+			break
 		}
 	}
-
-	newest := logGeneration(logPath, 1)
-	if _, err := os.Lstat(newest); !os.IsNotExist(err) {
-		return append(warnings, fmt.Errorf("%q is still in place, not rotating log file %q", newest, logPath))
+	for n := free; n >= 1; n-- {
+		src, dst := names[n-1], names[n]
+		if err := rotateRename(src, dst); err != nil {
+			if n == 1 {
+				return fmt.Errorf("unable to move log file %q to %q, appending to it instead: %v", src, dst, err)
+			}
+			return fmt.Errorf("unable to move old log file %q to %q, not rotating log file %q: %v", src, dst, logPath, err)
+		}
 	}
-	if err := rotateRename(logPath, newest); err != nil {
-		warnings = append(warnings, fmt.Errorf("unable to move log file %q to %q, appending to it instead: %v", logPath, newest, err))
-	}
-	return warnings
+	return nil
 }
 
 func main() {
@@ -199,7 +213,7 @@ func run(ctx context.Context) int {
 	}
 
 	logFile := settings.LogFile()
-	rotateWarnings := rotateLog(logFile, logSize, logKeep)
+	rotateWarning := rotateLog(logFile, logSize, logKeep)
 	lf, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0660)
 	if err != nil {
 		logger.Errorf("failed to open log file %q: %v", logFile, err)
@@ -208,8 +222,8 @@ func run(ctx context.Context) int {
 	defer lf.Close()
 	logger.Init("GooGet", *verbose, *systemLog, lf)
 	defer logger.Close()
-	for _, w := range rotateWarnings {
-		logger.Warningf("Log rotation: %v", w)
+	if rotateWarning != nil {
+		logger.Warningf("Log rotation: %v", rotateWarning)
 	}
 
 	progressSet := false
