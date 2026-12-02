@@ -16,10 +16,12 @@ package addrepo
 import (
 	"context"
 	"flag"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -116,6 +118,9 @@ func TestAddRepoRejectsFileOutsideRepoDir(t *testing.T) {
 		{desc: "reserved COM port in -file", args: []string{"-file", "COM1.repo", "foo", testURL}},
 		{desc: "reserved LPT port in -file", args: []string{"-file", "lpt9.repo", "foo", testURL}},
 		{desc: "reserved superscript COM port in -file", args: []string{"-file", "COM\u00b9.repo", "foo", testURL}},
+		{desc: "reserved LPT port zero in -file", args: []string{"-file", "LPT0.repo", "foo", testURL}},
+		{desc: "reserved superscript two COM port in -file", args: []string{"-file", "COM\u00b2.repo", "foo", testURL}},
+		{desc: "reserved superscript three COM port in -file", args: []string{"-file", "COM\u00b3.repo", "foo", testURL}},
 		{desc: "reserved console in -file", args: []string{"-file", "conin$.repo", "foo", testURL}},
 		{desc: "reserved name with extra extension in -file", args: []string{"-file", "nul.txt.repo", "foo", testURL}},
 		{desc: "reserved name with trailing space in -file", args: []string{"-file", "PRN .repo", "foo", testURL}},
@@ -239,5 +244,55 @@ func symlinkOrSkip(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("cannot create symlink %q: %v", link, err)
+	}
+}
+
+func TestRepoFileNameHint(t *testing.T) {
+	for _, tc := range []struct {
+		desc, file, name string
+		wantHint         bool
+	}{
+		{desc: "derived from repo name", name: "NUL", wantHint: true},
+		{desc: "derived from repo name with separator", name: "sub/evil", wantHint: true},
+		{desc: "explicit -file", file: "NUL.repo", name: "foo", wantHint: false},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			_, err := repoFileName(tc.file, tc.name)
+			if err == nil {
+				t.Fatalf("repoFileName(%q, %q) = nil error, want an error", tc.file, tc.name)
+			}
+			hint := fmt.Sprintf("derived from repo name %q, use -file to choose a file name", tc.name)
+			if got := strings.Contains(err.Error(), hint); got != tc.wantHint {
+				t.Errorf("repoFileName(%q, %q) = %v; contains the -file hint: %v, want %v", tc.file, tc.name, err, got, tc.wantHint)
+			}
+		})
+	}
+}
+
+// TestAddRepoLstatError checks that an error examining the repo file, other
+// than its absence, fails addrepo without writing anything. Here the repos
+// directory is a regular file. On Windows, Lstat reports that as a missing
+// path, so the write fails instead, with the same result.
+func TestAddRepoLstatError(t *testing.T) {
+	setup := func(_, repoDir string) {
+		if err := os.Remove(repoDir); err != nil {
+			t.Fatalf("removing %q: %v", repoDir, err)
+		}
+		if err := os.WriteFile(repoDir, []byte("not a directory\n"), 0644); err != nil {
+			t.Fatalf("writing %q: %v", repoDir, err)
+		}
+	}
+	status, parent, _ := runAddRepoWithSetup(t, setup, "foo", testURL)
+	if status != subcommands.ExitFailure {
+		t.Errorf("addrepo with the repos directory replaced by a file = %v, want %v", status, subcommands.ExitFailure)
+	}
+	if files := filesUnder(t, parent); !slices.Equal(files, []string{"root/repos"}) {
+		t.Errorf("files under the parent = %q, want only the file at root/repos", files)
+	}
+	if runtime.GOOS != "windows" {
+		dryStatus, _, _ := runAddRepoWithSetup(t, setup, "-dry_run", "foo", testURL)
+		if dryStatus != subcommands.ExitFailure {
+			t.Errorf("addrepo -dry_run with the repos directory replaced by a file = %v, want %v", dryStatus, subcommands.ExitFailure)
+		}
 	}
 }
