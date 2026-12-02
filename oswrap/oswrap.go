@@ -174,6 +174,12 @@ func renameAside(name string) (string, error) {
 // If the renamed file can't be deleted, renameAndTryRemove returns its name
 // and the delete error. Otherwise it returns "" and any error from before the
 // delete, in which case name is left as it was.
+//
+// If the process stops between the rename and the delete, the hidden .del-
+// file stays behind. Nothing removes it automatically: googet clean only
+// sweeps the cache directory, so in repos/ or a package directory the file
+// stays, and keeps that directory from being removed, until it is deleted by
+// hand.
 func renameAndTryRemove(name string) (left string, err error) {
 	fi, err := Lstat(name)
 	if os.IsNotExist(err) {
