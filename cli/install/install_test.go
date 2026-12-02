@@ -449,3 +449,66 @@ func TestInstallReinstallNoOpKeepsDB(t *testing.T) {
 		})
 	}
 }
+
+// TestInstallConfirmedReinstallWritesDB checks that a confirmed install
+// -reinstall that completes writes the database.
+func TestInstallConfirmedReinstallWritesDB(t *testing.T) {
+	settings.Initialize(t.TempDir(), false)
+	dbFile := settings.DBFile()
+	db, err := googetdb.NewDB(dbFile)
+	if err != nil {
+		t.Fatalf("googetdb.NewDB: %v", err)
+	}
+	defer db.Close()
+	downloader, err := client.NewDownloader("")
+	if err != nil {
+		t.Fatalf("NewDownloader: %v", err)
+	}
+	i := &installer{
+		db:              db,
+		cache:           t.TempDir(),
+		downloader:      downloader,
+		shouldReinstall: true,
+		confirm:         true,
+	}
+	gooDir, logDir := t.TempDir(), t.TempDir()
+	srv := testutil.ServeGoo(t, gooDir)
+	defer srv.Close()
+	pkg := goolib.PkgSpec{Name: "A", Arch: "noarch", Version: "1"}
+	rs := testutil.GenGoo(t, gooDir, logDir, pkg)
+	ps := client.PackageState{PackageSpec: rs.PackageSpec, Checksum: rs.Checksum, InstallDate: 1700000000}
+	if ps.DownloadURL, err = url.JoinPath(srv.URL, "..", rs.Source); err != nil {
+		t.Fatalf("url.JoinPath: %v", err)
+	}
+	ps.LocalPath = filepath.Join(i.cache, rs.PackageSpec.String()+".goo")
+	if err := db.WriteStateToDB(client.GooGetState{ps}); err != nil {
+		t.Fatalf("db.WriteStateToDB: %v", err)
+	}
+	before, err := os.ReadFile(dbFile)
+	if err != nil {
+		t.Fatalf("reading %s: %v", dbFile, err)
+	}
+	i.repoMap = client.RepoMap{srv.URL: client.Repo{Priority: priority.Default, Packages: []goolib.RepoSpec{rs}}}
+
+	var runErr error
+	withStdin(t, "y\n", func() {
+		captureStdout(func() {
+			runErr = i.installFromRepo(context.Background(), "A", []string{"noarch"})
+		})
+	})
+	if runErr != nil {
+		t.Fatalf("installFromRepo(A) = %v, want nil", runErr)
+	}
+	if !checkInstalled(t, logDir, pkg) {
+		t.Fatal("package A wasn't reinstalled")
+	}
+	// The rewritten row has the same content, but every write transaction
+	// changes the database file.
+	after, err := os.ReadFile(dbFile)
+	if err != nil {
+		t.Fatalf("reading %s: %v", dbFile, err)
+	}
+	if bytes.Equal(before, after) {
+		t.Error("the database file is unchanged after a completed reinstall")
+	}
+}
