@@ -19,7 +19,6 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,8 +38,32 @@ import (
 	"github.com/google/logger"
 )
 
+// testLog receives the log output of the tests.
+var testLog syncBuffer
+
 func init() {
-	logger.Init("test", true, false, io.Discard)
+	logger.Init("test", true, false, &testLog)
+}
+
+// syncBuffer is a bytes.Buffer that is safe for concurrent use.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// take returns the buffered output and empties the buffer.
+func (b *syncBuffer) take() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.buf.String()
+	b.buf.Reset()
+	return s
 }
 
 func TestDownload(t *testing.T) {
@@ -684,19 +707,31 @@ func TestPackageGCSReplacesFile(t *testing.T) {
 }
 
 func TestPackageGCSRefusesNonRegular(t *testing.T) {
-	setRetryDelay(t, func(int) time.Duration { return 0 })
+	// Count retries: a refused destination fails on the first attempt without
+	// retrying.
+	var retries atomic.Int32
+	setRetryDelay(t, func(int) time.Duration { retries.Add(1); return 0 })
 	payload := []byte("package payload")
 	chksum := goolib.Checksum(bytes.NewReader(payload))
 	requests := newGCSEmulator(t, payload)
 	refuse := func(t *testing.T, dst string) {
 		t.Helper()
 		requests.Store(0)
+		retries.Store(0)
+		testLog.take()
 		err := Package(context.Background(), "gs://bkt/pkg.goo", dst, chksum, stallDownloader(time.Second))
 		if !errors.Is(err, errNotRegularFile) {
 			t.Errorf("Package(gs://bkt/pkg.goo) = %v, want an error matching errNotRegularFile", err)
 		}
 		if n := requests.Load(); n != 0 {
 			t.Errorf("Package made %d GCS requests, want 0", n)
+		}
+		if n := retries.Load(); n != 0 {
+			t.Errorf("Package retried %d times, want 0", n)
+		}
+		wantLog := "Refusing to remove " + dst + ": it isn't a regular file"
+		if got := testLog.take(); !strings.Contains(got, wantLog) {
+			t.Errorf("log output = %q, want it to contain %q", got, wantLog)
 		}
 	}
 

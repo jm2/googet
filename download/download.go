@@ -54,14 +54,6 @@ var retryDelay = func(retry int) time.Duration {
 // HTTP download resumes from the partial file when the server supports it.
 func Package(ctx context.Context, pkgURL, dst, chksum string, downloader *client.Downloader) error {
 	isGCSURL, bucket, object := goolib.SplitGCSUrl(pkgURL)
-	if isGCSURL {
-		// Refuse a destination that isn't a regular file before the first
-		// attempt; retrying can't change it. Other errors are left to the
-		// attempts.
-		if err := checkReplaceable(dst); errors.Is(err, errNotRegularFile) {
-			return err
-		}
-	}
 	try := func() error {
 		if !isGCSURL {
 			return packageHTTP(ctx, pkgURL, dst, chksum, downloader)
@@ -73,7 +65,7 @@ func Package(ctx context.Context, pkgURL, dst, chksum string, downloader *client
 	}
 	for attempt := 1; ; attempt++ {
 		err := try()
-		if err == nil || ctx.Err() != nil || attempt == maxAttempts {
+		if err == nil || ctx.Err() != nil || attempt == maxAttempts || errors.Is(err, errNotRegularFile) {
 			return err
 		}
 		d := retryDelay(attempt)
@@ -302,6 +294,9 @@ func checkReplaceable(dst string) error {
 // returned, so a mistaken destination is never deleted.
 func removeFile(dst string) error {
 	if err := checkReplaceable(dst); err != nil {
+		if errors.Is(err, errNotRegularFile) {
+			logger.Errorf("Refusing to remove %s: it isn't a regular file", dst)
+		}
 		return err
 	}
 	if err := oswrap.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
