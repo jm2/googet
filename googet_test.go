@@ -871,6 +871,10 @@ func TestRunRemoveDryRunUnprivileged(t *testing.T) {
 	if !strings.Contains(res.stdout, "B.noarch") || !strings.Contains(res.stdout, "Dry run") {
 		t.Errorf("googet remove -dry_run A printed %q, want the dry-run list naming B", res.stdout)
 	}
+	// Without -verbose, the logger set up for this path prints nothing.
+	if res.stderr != "" {
+		t.Errorf("googet remove -dry_run A wrote %q to stderr, want nothing without -verbose", res.stderr)
+	}
 	if len(res.trace) != 0 {
 		t.Errorf("run() steps called: %v, want none", res.trace)
 	}
