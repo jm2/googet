@@ -18,7 +18,7 @@ func TestInitialize(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error creating conf file: %v", err)
 	}
-	content := []byte("archs: [noarch, x86_64, arm64]\ncachelife: 10m\nlockfilemaxage: 1x\nallowunsafeurl: true\nprogress: false\ninstalltimeout: 90m\ninactivitytimeout: 2m\ninactivitymode: Monitor")
+	content := []byte("archs: [noarch, x86_64, arm64]\ncachelife: 10m\nlockfilemaxage: 1x\nallowunsafeurl: true\nprogress: false\ninstalltimeout: 90m\ninactivitytimeout: 2m\ninactivitymode: Off")
 	if _, err := f.Write(content); err != nil {
 		t.Fatalf("error writing conf file: %v", err)
 	}
@@ -83,7 +83,8 @@ func TestInitialize(t *testing.T) {
 	})
 
 	t.Run("Parsing InactivityMode", func(t *testing.T) {
-		if got, want := goolib.InactivityMode, goolib.InactivityMonitor; got != want {
+		// Neither the default nor the fallback for an invalid value.
+		if got, want := goolib.InactivityMode, goolib.InactivityOff; got != want {
 			t.Errorf("goolib.InactivityMode got: %q, want: %q", got, want)
 		}
 	})

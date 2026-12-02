@@ -121,9 +121,9 @@ const (
 // InactivityEnforce, the default, kills it and all of its descendants, but
 // never while it shows a dialog a user can answer, including on a locked
 // console or a disconnected RDP session. InactivityOff disables the limit, and
-// InactivityMonitor or any other value logs a warning for each stretch of
-// inactivity or stuck dialog, and another one if activity resumes, for example
-// during a staged rollout. Work by descendants that break away from the job,
+// InactivityMonitor (useful during a staged rollout) or any other value logs a
+// warning for each stretch of inactivity or stuck dialog, and another one if
+// activity resumes. Work by descendants that break away from the job,
 // and by other services, WMI or scheduled tasks the command hands work to, is
 // not seen as activity, so InactivityEnforce can kill the command while that
 // work carries on. googet sets it from the inactivitymode key in googet.conf,

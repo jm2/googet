@@ -98,10 +98,11 @@ that service process is still running. Work by descendants that break away from
 the job or by other services, WMI or scheduled tasks does not count; a command
 waiting for such work looks inactive, so `enforce` kills it while that work
 carries on. `inactivitymode` is `enforce` (the default) to kill the command,
-`monitor` to log a warning when the command goes inactive and when it becomes
-active again (for example during a staged rollout), or `off`; the
-`inactivitymode` value is not case-sensitive, and an invalid value logs an
-error and uses `monitor`.
+`monitor` (useful during a staged rollout) to log a warning when the command
+goes inactive and when it becomes active again, or `off`; the `inactivitymode`
+value is not case-sensitive, and an invalid value logs an error and uses
+`monitor`. An invalid `inactivitytimeout`, such as `30` without a unit, logs an
+error and keeps the default `5m`.
 
 Any standard Windows dialog (window class `#32770`, which some progress windows
 also use) or owned window with a modal frame counts as a dialog. `enforce` does
