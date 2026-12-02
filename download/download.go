@@ -37,6 +37,7 @@ import (
 	"github.com/google/googet/v2/oswrap"
 	"github.com/google/googet/v2/progress"
 	"github.com/google/logger"
+	"google.golang.org/api/googleapi"
 )
 
 // maxAttempts is how many times Package tries a download before giving up.
@@ -66,7 +67,7 @@ func Package(ctx context.Context, pkgURL, dst, chksum string, downloader *client
 	}
 	for attempt := 1; ; attempt++ {
 		err := try()
-		if err == nil || ctx.Err() != nil || attempt == maxAttempts || isPermanent(err) {
+		if err == nil || ctx.Err() != nil || attempt == maxAttempts || IsPermanent(err) {
 			return err
 		}
 		d := retryDelay(attempt)
@@ -91,21 +92,31 @@ func (e *statusError) Error() string {
 	return fmt.Sprintf("downloading %s: unexpected status %s", e.url, e.status)
 }
 
-// isPermanent reports whether a failed download attempt would fail the same
+// IsPermanent reports whether a failed download attempt would fail the same
 // way if tried again, so Package should not retry it. Only a 4xx status other
-// than 408, 425 or 429, and a missing GCS object, are permanent. Everything
-// else, including timeouts, stalls, 5xx statuses, network errors and checksum
-// mismatches, is retried.
-func isPermanent(err error) bool {
+// than 408, 425 or 429, from an HTTP server or the GCS API, and a missing GCS
+// object are permanent. Everything else, including timeouts, stalls, 5xx
+// statuses, network errors and checksum mismatches, is retried.
+func IsPermanent(err error) bool {
 	var sErr *statusError
 	if errors.As(err, &sErr) {
-		switch sErr.code {
-		case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
-			return false
-		}
-		return sErr.code >= 400 && sErr.code < 500
+		return permanentStatus(sErr.code)
+	}
+	var gErr *googleapi.Error
+	if errors.As(err, &gErr) {
+		return permanentStatus(gErr.Code)
 	}
 	return client.IsGCSNotFound(err)
+}
+
+// permanentStatus reports whether an HTTP status code means a request would
+// fail the same way if tried again: any 4xx status except 408, 425 and 429.
+func permanentStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return false
+	}
+	return code >= 400 && code < 500
 }
 
 // packageHTTP downloads a package from an HTTP(S) server. A failed download

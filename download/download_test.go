@@ -40,6 +40,7 @@ import (
 	"github.com/google/googet/v2/goolib"
 	"github.com/google/googet/v2/oswrap"
 	"github.com/google/logger"
+	"google.golang.org/api/googleapi"
 )
 
 func init() {
@@ -724,6 +725,13 @@ func TestIsPermanent(t *testing.T) {
 		{"500", status(http.StatusInternalServerError), false},
 		{"503", status(http.StatusServiceUnavailable), false},
 		{"GCS object not found", storage.ErrObjectNotExist, true},
+		{"googleapi 403", &googleapi.Error{Code: http.StatusForbidden}, true},
+		{"wrapped googleapi 403", fmt.Errorf("open: %w", &googleapi.Error{Code: http.StatusForbidden}), true},
+		{"googleapi 404", &googleapi.Error{Code: http.StatusNotFound}, true},
+		{"googleapi 408", &googleapi.Error{Code: http.StatusRequestTimeout}, false},
+		{"googleapi 425", &googleapi.Error{Code: http.StatusTooEarly}, false},
+		{"googleapi 429", &googleapi.Error{Code: http.StatusTooManyRequests}, false},
+		{"googleapi 503", &googleapi.Error{Code: http.StatusServiceUnavailable}, false},
 		{"net timeout", &url.Error{Op: "Get", URL: "http://example.com", Err: timeoutError{}}, false},
 		{"stall", fmt.Errorf("downloading x: %w", client.ErrStalled), false},
 		{"context deadline", context.DeadlineExceeded, false},
@@ -731,8 +739,8 @@ func TestIsPermanent(t *testing.T) {
 		{"nil", nil, false},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			if got := isPermanent(tc.err); got != tc.want {
-				t.Errorf("isPermanent(%v) = %v, want %v", tc.err, got, tc.want)
+			if got := IsPermanent(tc.err); got != tc.want {
+				t.Errorf("IsPermanent(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
@@ -800,11 +808,16 @@ func TestPackageRetriesChecksumMismatch(t *testing.T) {
 	var gets atomic.Int32
 	var sizeAtRetry atomic.Int64
 	srv := newMethodServer(t, headOK(len(payload), true), func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 		if gets.Add(1) == 1 {
-			w.Write(bytes.Repeat([]byte("x"), len(payload)))
+			// A corrupt body shorter than the payload. If it were kept, the
+			// retry would resume from it instead of starting from an empty
+			// file; a full-length leftover would be truncated either way.
+			corrupt := bytes.Repeat([]byte("x"), len(payload)/2)
+			w.Header().Set("Content-Length", strconv.Itoa(len(corrupt)))
+			w.Write(corrupt)
 			return
 		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 		// packageHTTP has reopened dst by now; the corrupt bytes must be gone.
 		if fi, err := os.Stat(dst); err == nil {
 			sizeAtRetry.Store(fi.Size())
