@@ -314,7 +314,7 @@ func run(ctx context.Context) int {
 	var err error
 	ownerWarning, err = setDefaultOwner()
 	if err != nil {
-		logger.Errorf("Unable to prepare the googet root: %v", err)
+		logger.Errorf("Unable to set the default owner: %v", err)
 		return 1
 	}
 	// The root is created only after the admin check, so an unelevated run
