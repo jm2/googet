@@ -666,24 +666,37 @@ func wofBacking(path string) (provider, algorithm uint32, err error) {
 		return 0, 0, err
 	}
 	defer windows.CloseHandle(h)
-	// The output is a WOF_EXTERNAL_INFO (Version, Provider) followed, for
-	// WOF_PROVIDER_FILE, by a FILE_PROVIDER_EXTERNAL_INFO_V1 (Version,
-	// Algorithm, Flags). Other providers return more data, so leave room.
-	var out [16]uint32
+	// The output is a WOF_EXTERNAL_INFO followed, for WOF_PROVIDER_FILE, by a
+	// FILE_PROVIDER_EXTERNAL_INFO_V1. Other providers return more data, so
+	// leave trailing room in the buffer.
+	type wofExternalInfo struct {
+		Version  uint32
+		Provider uint32
+	}
+	type fileProviderExternalInfoV1 struct {
+		Version   uint32
+		Algorithm uint32
+		Flags     uint32
+	}
+	var out struct {
+		wof  wofExternalInfo
+		file fileProviderExternalInfoV1
+		pad  [11]uint32
+	}
 	var n uint32
-	if err := windows.DeviceIoControl(h, fsctlGetExternalBacking, nil, 0, (*byte)(unsafe.Pointer(&out[0])), uint32(unsafe.Sizeof(out)), &n, nil); err != nil {
+	if err := windows.DeviceIoControl(h, fsctlGetExternalBacking, nil, 0, (*byte)(unsafe.Pointer(&out)), uint32(unsafe.Sizeof(out)), &n, nil); err != nil {
 		return 0, 0, err
 	}
-	if n < 8 {
-		return 0, 0, fmt.Errorf("FSCTL_GET_EXTERNAL_BACKING returned %d bytes, want at least 8", n)
+	if min := uint32(unsafe.Sizeof(out.wof)); n < min {
+		return 0, 0, fmt.Errorf("FSCTL_GET_EXTERNAL_BACKING returned %d bytes, want at least %d", n, min)
 	}
-	if out[1] != wofProviderFile {
-		return out[1], 0, nil
+	if out.wof.Provider != wofProviderFile {
+		return out.wof.Provider, 0, nil
 	}
-	if n < 20 {
-		return 0, 0, fmt.Errorf("FSCTL_GET_EXTERNAL_BACKING returned %d bytes for WOF_PROVIDER_FILE, want at least 20", n)
+	if min := uint32(unsafe.Sizeof(out.wof) + unsafe.Sizeof(out.file)); n < min {
+		return 0, 0, fmt.Errorf("FSCTL_GET_EXTERNAL_BACKING returned %d bytes for WOF_PROVIDER_FILE, want at least %d", n, min)
 	}
-	return out[1], out[3], nil
+	return out.wof.Provider, out.file.Algorithm, nil
 }
 
 func TestCheckEntriesWOFAndSymlinkAndPreOpenedWriter(t *testing.T) {
@@ -799,8 +812,8 @@ func TestCheckEntriesWOFAndSymlinkAndPreOpenedWriter(t *testing.T) {
 			t.Errorf("CheckEntries on trusted WOF-compressed log = %+v, want no change and no failure", r)
 		}
 		checkContent(t, logPath, content)
-		if provider, _, err := wofBacking(logPath); err != nil || provider != wofProviderFile {
-			t.Errorf("after CheckEntries, wofBacking(%q) = provider %d, error %v; want the log still WOF-compressed", logPath, provider, err)
+		if provider, algorithm, err := wofBacking(logPath); err != nil || provider != wofProviderFile || algorithm != fileProviderCompressionXpress4K {
+			t.Errorf("after CheckEntries, wofBacking(%q) = provider %d, algorithm %d, error %v; want WOF_PROVIDER_FILE (%d) with XPRESS4K (%d)", logPath, provider, algorithm, err, wofProviderFile, fileProviderCompressionXpress4K)
 		}
 
 		// An untrusted WOF-compressed log is still removed cleanly.

@@ -481,8 +481,6 @@ func runContained(c *exec.Cmd, timeout time.Duration) (err error) {
 	if err != nil {
 		return err
 	}
-	// Kill the command itself too, in case killing its tree missed it (for
-	// example if terminating the job failed), so that waiting stays bounded.
 	// Copy *p rather than mutating p.kill, which startContained's signal relay
 	// may read concurrently.
 	supervised := *p
