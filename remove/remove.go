@@ -117,12 +117,13 @@ func runUninstall(ctx context.Context, ps *client.PackageState, downloader *clie
 			return fmt.Errorf("%w: %s is not cached and its DownloadURL was not saved", ErrPackageUnavailable, name)
 		}
 		if err := download.Package(ctx, ps.DownloadURL, ps.LocalPath, ps.Checksum, downloader); err != nil {
-			if download.IsPermanent(err) && !download.IsProxyAuthRequired(err) {
+			if download.IsPermanent(err) && !download.IsAuthFailure(err) {
 				return fmt.Errorf("%w: redownloading %s failed, it may no longer exist in the repo: %w", ErrPackageUnavailable, name, err)
 			}
-			// A cancelled run, a proxy or network error, a proxy that
-			// needs other credentials or a server error doesn't show that
-			// the package is gone, so a later run may still download it.
+			// A cancelled run, a proxy or network error, a repo or proxy
+			// that denies access with the current credentials or a server
+			// error doesn't show that the package is gone, so a later run
+			// may still download it.
 			return fmt.Errorf("redownloading %s failed: %w", name, err)
 		}
 	}

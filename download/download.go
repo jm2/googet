@@ -103,13 +103,21 @@ func IsPermanent(err error) bool {
 	return client.IsGCSNotFound(err)
 }
 
-// IsProxyAuthRequired reports whether err is an HTTP 407 (Proxy
-// Authentication Required) response from an HTTP server or the GCS API.
-// IsPermanent counts it as permanent, since retrying with the same
-// credentials fails the same way, but fixing the proxy credentials clears it.
-func IsProxyAuthRequired(err error) bool {
+// IsAuthFailure reports whether err is an HTTP 401 (Unauthorized), 403
+// (Forbidden) or 407 (Proxy Authentication Required) response from an HTTP
+// server or the GCS API. IsPermanent counts these as permanent, since
+// retrying with the same credentials fails the same way, but fixing the
+// credentials or access clears them.
+func IsAuthFailure(err error) bool {
 	code, ok := httpStatusCode(err)
-	return ok && code == http.StatusProxyAuthRequired
+	if !ok {
+		return false
+	}
+	switch code {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusProxyAuthRequired:
+		return true
+	}
+	return false
 }
 
 // httpStatusCode extracts an HTTP status code from a download statusError or

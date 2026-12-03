@@ -451,11 +451,12 @@ func TestUninstallPkgPackageUnavailable(t *testing.T) {
 }
 
 // TestUninstallPkgTransientDownloadFailure checks that a download failing for
-// a reason that may pass, such as a cancelled run or a server error, doesn't
-// show that the package is gone, so the error doesn't match
-// ErrPackageUnavailable. It still wraps the download error, so callers can tell
-// why, and nothing is removed. The server error case waits for
-// download.Package's retries, about 3s.
+// a reason that may pass, such as a cancelled run, a server error or a repo or
+// proxy that denies access with the current credentials, doesn't show that
+// the package is gone, so the error doesn't match ErrPackageUnavailable. It
+// still wraps the download error, so callers can tell why, and nothing is
+// removed. The server error case waits for download.Package's retries, about
+// 3s.
 func TestUninstallPkgTransientDownloadFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -483,6 +484,22 @@ func TestUninstallPkgTransientDownloadFailure(t *testing.T) {
 			ps.DownloadURL = srv.URL + "/" + filepath.Base(ps.LocalPath)
 			return t.Context()
 		}, "407"},
+		{"unauthorized", func(t *testing.T, ps *client.PackageState) context.Context {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			}))
+			t.Cleanup(srv.Close)
+			ps.DownloadURL = srv.URL + "/" + filepath.Base(ps.LocalPath)
+			return t.Context()
+		}, "401"},
+		{"forbidden", func(t *testing.T, ps *client.PackageState) context.Context {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+			}))
+			t.Cleanup(srv.Close)
+			ps.DownloadURL = srv.URL + "/" + filepath.Base(ps.LocalPath)
+			return t.Context()
+		}, "403"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var ctx context.Context
