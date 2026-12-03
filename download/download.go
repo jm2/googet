@@ -98,15 +98,33 @@ func (e *statusError) Error() string {
 // object are permanent. Everything else, including timeouts, stalls, 5xx
 // statuses, network errors and checksum mismatches, is retried.
 func IsPermanent(err error) bool {
+	if code, ok := httpStatusCode(err); ok {
+		return permanentStatus(code)
+	}
+	return client.IsGCSNotFound(err)
+}
+
+// IsProxyAuthRequired reports whether err is an HTTP 407 (Proxy
+// Authentication Required) response from an HTTP server or the GCS API.
+// IsPermanent counts it as permanent, since retrying with the same
+// credentials fails the same way, but fixing the proxy credentials clears it.
+func IsProxyAuthRequired(err error) bool {
+	code, ok := httpStatusCode(err)
+	return ok && code == http.StatusProxyAuthRequired
+}
+
+// httpStatusCode extracts an HTTP status code from a download statusError or
+// a GCS googleapi.Error.
+func httpStatusCode(err error) (int, bool) {
 	var sErr *statusError
 	if errors.As(err, &sErr) {
-		return permanentStatus(sErr.code)
+		return sErr.code, true
 	}
 	var gErr *googleapi.Error
 	if errors.As(err, &gErr) {
-		return permanentStatus(gErr.Code)
+		return gErr.Code, true
 	}
-	return client.IsGCSNotFound(err)
+	return 0, false
 }
 
 // permanentStatus reports whether an HTTP status code means a request would
@@ -371,10 +389,16 @@ func removeFile(dst string) error {
 	return nil
 }
 
+// ExtractDir returns the directory ExtractPkg extracts the package at src
+// into.
+func ExtractDir(src string) string {
+	return strings.TrimSuffix(src, filepath.Ext(src))
+}
+
 // ExtractPkg takes a path to a package and extracts it to a directory based on the
 // package name, it returns the path to the extracted directory.
 func ExtractPkg(src string) (dst string, err error) {
-	dst = strings.TrimSuffix(src, filepath.Ext(src))
+	dst = ExtractDir(src)
 	if src == "" || dst == "" {
 		return "", fmt.Errorf("package extraction paths are invalid: src %s, dst %s", src, dst)
 	}
