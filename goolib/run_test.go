@@ -335,6 +335,50 @@ func TestRunExitCodeWhileDrainingOutput(t *testing.T) {
 	}
 }
 
+func TestKillTree(t *testing.T) {
+	errTree := errors.New("tree kill failed")
+	errCmd := errors.New("command kill failed")
+	for _, tt := range []struct {
+		name          string
+		treeErr       error
+		cmdErr        error
+		exited        bool
+		want, wantNot []error
+	}{
+		// The command may still be exiting after the tree kill reached it.
+		{name: "tree killed", cmdErr: errCmd, wantNot: []error{errCmd}},
+		{name: "tree kill failed", treeErr: errTree, cmdErr: errCmd, want: []error{errTree, errCmd}},
+		{name: "command killed", treeErr: errTree, want: []error{errTree}},
+		{name: "command done", treeErr: errTree, cmdErr: os.ErrProcessDone, want: []error{errTree}, wantNot: []error{os.ErrProcessDone}},
+		{name: "command exited", treeErr: errTree, cmdErr: errCmd, exited: true, want: []error{errTree}, wantNot: []error{errCmd}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			killedCmd := false
+			err := killTree(
+				func() error { return tt.treeErr },
+				func() error { killedCmd = true; return tt.cmdErr },
+				func() bool { return tt.exited },
+			)
+			if !killedCmd {
+				t.Error("killTree() did not kill the command itself")
+			}
+			if (err != nil) != (len(tt.want) > 0) {
+				t.Errorf("killTree() error = %v, want an error: %t", err, len(tt.want) > 0)
+			}
+			for _, w := range tt.want {
+				if !errors.Is(err, w) {
+					t.Errorf("killTree() error = %v, want it to wrap %v", err, w)
+				}
+			}
+			for _, w := range tt.wantNot {
+				if errors.Is(err, w) {
+					t.Errorf("killTree() error = %v, want it not to wrap %v", err, w)
+				}
+			}
+		})
+	}
+}
+
 func TestReraiseNil(t *testing.T) {
 	start := time.Now()
 	Reraise(nil)

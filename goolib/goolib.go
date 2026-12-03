@@ -486,13 +486,7 @@ func runContained(c *exec.Cmd, timeout time.Duration) (err error) {
 	// Copy *p rather than mutating p.kill, which startContained's signal relay
 	// may read concurrently.
 	supervised := *p
-	supervised.kill = func() error {
-		err := p.kill()
-		if kerr := c.Process.Kill(); kerr != nil && !errors.Is(kerr, os.ErrProcessDone) && !p.exited() {
-			err = errors.Join(err, kerr)
-		}
-		return err
-	}
+	supervised.kill = func() error { return killTree(p.kill, c.Process.Kill, p.exited) }
 	done := make(chan error, 1)
 	go func() { done <- c.Wait() }()
 	return supervise(c.Path, done, &supervised, timeout, newWatch(p.activity, &out, InactivityTimeout, InactivityMode))
@@ -778,6 +772,20 @@ func newWatch(activity func() (cpu, io uint64, err error), out *byteCounter, lim
 		info:       logger.Infof,
 		unattended: isUnattended,
 	}
+}
+
+// killTree kills a command and all of its descendants with kill, then kills
+// the command itself with killCmd too, in case kill missed it (for example if
+// terminating the job failed), so that waiting for it stays bounded. killCmd
+// can fail while a command that kill did reach is still exiting, so its error
+// is only returned alongside one from kill, and never if the command already
+// exited.
+func killTree(kill, killCmd func() error, exited func() bool) error {
+	err := kill()
+	if kerr := killCmd(); err != nil && kerr != nil && !errors.Is(kerr, os.ErrProcessDone) && !exited() {
+		err = errors.Join(err, kerr)
+	}
+	return err
 }
 
 // interruptedError returns an error wrapping ErrInterrupted if Interrupted is

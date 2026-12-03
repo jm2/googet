@@ -740,9 +740,19 @@ func TestWalkServiceTree(t *testing.T) {
 			notInspected: []uint32{12},
 		},
 		{
-			// 3 is a candidate but not a root, yet descends from 1.
+			// 3 is a candidate but not a root, yet descends from 1. Candidates
+			// are popped last first, so 1 reaches 3 before 3 is tried as a
+			// root.
 			name:       "rejected candidate counted as a descendant",
 			candidates: []uint32{3, 1},
+			self:       99,
+			wantCPU:    1 + 2 + 4 + 8,
+			wantIO:     (10 + 1) + (20 + 1) + (40 + 1) + (80 + 1),
+		},
+		{
+			// Here 3 is rejected as a root before 1 reaches it.
+			name:       "candidate rejected before it is reached as a descendant",
+			candidates: []uint32{1, 3},
 			self:       99,
 			wantCPU:    1 + 2 + 4 + 8,
 			wantIO:     (10 + 1) + (20 + 1) + (40 + 1) + (80 + 1),
