@@ -31,6 +31,7 @@
     "       - Change: A flag after a package name is now a usage error (exit status 2); put flags before package names. 'update', 'check', 'clean' and 'listrepos' reject positional arguments.",
     "       - Change: googet keeps five rotated log files of up to 25 MiB instead of one of 10 MiB, and a failed log rotation no longer stops googet.",
     "       - Change: 'googet remove' downloads a package again only when its uninstall command needs the package, keeps the uninstall logs when an uninstall fails, and suggests -skip_uninstaller when a needed package can no longer be downloaded.",
+    "       - Change: The Go module path is now github.com/google/googet/v3, matching the release version. Go code that imports github.com/google/googet/v2 must change its imports.",
     "       - Fix: Downloads that fail permanently (for example HTTP 404) are no longer retried, a failed download no longer leaves an empty package file, and a GCS download never deletes a directory at its destination.",
     "       - Fix: googet uses its own HTTP client instead of changing the process-wide default, and no longer retries a request that timed out.",
     "       - Fix: Package paths that would land outside the extraction directory are rejected.",
