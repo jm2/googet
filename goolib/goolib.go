@@ -132,11 +132,28 @@ var InactivityMode = InactivityMonitor
 // ErrDialog is wrapped by the error Run returns when it kills a command that
 // showed a dialog nobody could answer (as in session 0 or on a window station
 // without a display) for InactivityTimeout while writing no output, starting
-// no processes, and neither doing I/O nor seeing I/O or a count change among
-// the Windows Installer, servicing and descendant processes counted by
-// InactivityTimeout. Dialogs shown by those out-of-job service or descendant
-// processes themselves are not seen.
+// no processes, seeing no I/O or count change among the Windows Installer,
+// servicing and descendant processes counted by InactivityTimeout, and doing
+// no meaningful I/O in the dialog owner's in-job process subtree (I/O by
+// unrelated waiting ancestors or siblings in the job does not reset the dialog
+// timer, nor does occasional small housekeeping I/O of at most a couple of
+// operations and 4 KiB per tick). Dialog text from Static child controls is
+// included on a best-effort basis. Dialogs shown by out-of-job service or
+// descendant processes themselves are not seen.
 var ErrDialog = errors.New("command blocked on a dialog")
+
+// dialogIOFloorOps and dialogIOFloorBytes are the maximum per-tick increases in
+// I/O operation and transfer byte counts from a dialog owner's subtree that
+// still count as idle while a dialog is shown. Idle Windows processes blocked
+// in a dialog can still incur rare small I/O operations (for example a few
+// hundred bytes per minute from injected DLLs or runtime timers) that would
+// otherwise keep resetting the dialog grace period. Real installer work
+// exceeds these bounds, and any output, new process in the job, or Windows
+// Installer or servicing change always resets the stretch.
+var (
+	dialogIOFloorOps   uint64 = 2
+	dialogIOFloorBytes uint64 = 4096
+)
 
 // dialogGrace, if positive, overrides InactivityTimeout in tests as the dialog
 // grace window before acting on an unanswerable dialog or logging a
@@ -269,6 +286,26 @@ func Run(c *exec.Cmd, ec []int, w io.Writer) error {
 	return nil
 }
 
+// dialogInfo describes a dialog window found for a supervised command.
+type dialogInfo struct {
+	title string
+	text  string
+	owner uint32
+}
+
+// dialogSample holds the counters that decide whether a dialog's owner subtree
+// is doing work. subtreeOps and subtreeBytes sum the I/O operation and
+// transfer byte counts of the dialog owner and its live in-job descendants
+// (plus live orphaned job members created no earlier than the owner). strict
+// sums counters whose smallest change always counts as work: new processes
+// started in the job, Windows Installer and servicing activity, and command
+// output.
+type dialogSample struct {
+	subtreeOps   uint64
+	subtreeBytes uint64
+	strict       uint64
+}
+
 // contained controls a command started by startContained.
 type contained struct {
 	// kill kills the command and all of its descendants.
@@ -282,11 +319,15 @@ type contained struct {
 	// processes, or an error if they cannot be read. They may also count other
 	// processes doing its work. It is nil where such counters are unavailable.
 	activity func() (cpu, io uint64, err error)
-	// dialog returns the title of a dialog of the command or its descendants,
-	// and whether there is one, given whether nobody can answer it, which
-	// decides whether hidden dialogs count. It is nil where windows cannot be
-	// listed.
-	dialog func(unattended bool) (title string, ok bool)
+	// dialog returns the title, best-effort body text, and owning PID of a
+	// dialog of the command or its descendants, and whether there is one,
+	// given whether nobody can answer it, which decides whether hidden dialogs
+	// count. It is nil where windows cannot be listed.
+	dialog func(unattended bool) (dialogInfo, bool)
+	// dialogActivity returns the owner-subtree and strict I/O counters for the
+	// process owning a detected dialog, or an error if they cannot be read
+	// reliably. It is nil where per-subtree counters are unavailable.
+	dialogActivity func(owner uint32) (dialogSample, error)
 }
 
 // addActivity returns an activity func that sums the counters of a and b and
@@ -300,15 +341,78 @@ func addActivity(a, b func() (cpu, io uint64, err error)) func() (cpu, io uint64
 	}
 }
 
-// procSample is what walkServiceTree learns about a process: its creation
-// time, CPU time and I/O count, whether it is still running and its times
-// could be read, and its image path, or the error that kept it from being
-// read.
+// procSample is what walkProcTree learns about a process: its creation time,
+// CPU time, combined I/O count (ops plus bytes), separate I/O operation and
+// transfer byte counts, whether it is still running and its times could be
+// read, whether it is known to have exited rather than failing to open or
+// read, its image path, and any errors reading the process, its image path, or
+// its I/O counters.
 type procSample struct {
 	created, cpu, io uint64
+	ioOps, ioBytes   uint64
 	ok               bool
+	exited           bool
 	image            string
 	imageErr         error
+	readErr          error
+	ioErr            error
+}
+
+// procEdge is a process to visit in walkProcTree, either a root or a child
+// expected to have been created no earlier than minCreate.
+type procEdge struct {
+	pid       uint32
+	minCreate uint64
+	root      bool
+}
+
+// walkProcTree traverses the process trees rooted at roots through children,
+// skipping self (when non-zero), processes created after taken, and stale
+// child links whose creation time precedes minCreate. Each PID is inspected at
+// most once through a fresh cache around inspect.
+// visit is called once per uncounted candidate after the created > taken and
+// minCreate checks; if it returns (false, nil) the node is not counted and its
+// children are not walked (a skipped root can still be reached later as a
+// descendant). If visit returns an error, the walk stops and returns it.
+func walkProcTree(roots []procEdge, children map[uint32][]uint32, self uint32, taken uint64, inspect func(pid uint32) procSample, visit func(e procEdge, s procSample) (bool, error)) error {
+	cache := map[uint32]procSample{}
+	read := func(pid uint32) procSample {
+		if s, ok := cache[pid]; ok {
+			return s
+		}
+		s := inspect(pid)
+		cache[pid] = s
+		return s
+	}
+	counted := map[uint32]bool{}
+	todo := make([]procEdge, len(roots))
+	copy(todo, roots)
+	for len(todo) > 0 {
+		e := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if (self != 0 && e.pid == self) || counted[e.pid] {
+			continue
+		}
+		s := read(e.pid)
+		if s.ok && s.created > taken {
+			continue
+		}
+		if s.ok && s.created < e.minCreate {
+			continue
+		}
+		ok, err := visit(e, s)
+		if err != nil {
+			return err
+		}
+		if !ok || !s.ok {
+			continue
+		}
+		counted[e.pid] = true
+		for _, child := range children[e.pid] {
+			todo = append(todo, procEdge{pid: child, minCreate: s.created})
+		}
+	}
+	return nil
 }
 
 // walkServiceTree sums the CPU time and I/O count (plus one per counted
@@ -322,6 +426,44 @@ type procSample struct {
 // a root. inspect is called at most once per process, so that isRoot and the
 // counts see the same process.
 func walkServiceTree(candidates []uint32, children map[uint32][]uint32, self uint32, taken uint64, inspect func(pid uint32) procSample, isRoot func(pid uint32, s procSample) bool) (cpu, io uint64) {
+	roots := make([]procEdge, len(candidates))
+	for i, r := range candidates {
+		roots[i] = procEdge{pid: r, root: true}
+	}
+	_ = walkProcTree(roots, children, self, taken, inspect, func(e procEdge, s procSample) (bool, error) {
+		// Check !s.ok after isRoot so OpenProcess errors on a candidate root
+		// (which set imageErr with ok=false) still warn once.
+		if e.root && !isRoot(e.pid, s) {
+			return false, nil
+		}
+		if !s.ok {
+			return false, nil
+		}
+		// A process starting or exiting changes the count, which is a
+		// change too.
+		cpu += s.cpu
+		io += s.io + 1
+		return true, nil
+	})
+	return cpu, io
+}
+
+// subtreeIO sums the I/O operation and transfer byte counts of the dialog
+// owner and its live descendants that are members of the job, plus any live
+// orphaned job member created no earlier than the owner whose Toolhelp parent
+// is no longer a live job member created no later than it (covering workers
+// orphaned by an intermediate process such as cmd /c start). It fails closed
+// when the job PID list is incomplete, when the owner is not a listed member
+// or cannot be read (including exiting or being reused after taken), or when a
+// live job member needed for the subtree or orphan check cannot be opened or
+// has unreadable I/O counters.
+func subtreeIO(owner uint32, members map[uint32]bool, complete bool, parent map[uint32]uint32, children map[uint32][]uint32, taken uint64, inspect func(pid uint32) procSample) (ops, bytes uint64, err error) {
+	if !complete {
+		return 0, 0, errors.New("job process list was truncated")
+	}
+	if owner == 0 || !members[owner] {
+		return 0, 0, fmt.Errorf("dialog owner process %d is not in the job", owner)
+	}
 	cache := map[uint32]procSample{}
 	read := func(pid uint32) procSample {
 		if s, ok := cache[pid]; ok {
@@ -331,45 +473,87 @@ func walkServiceTree(candidates []uint32, children map[uint32][]uint32, self uin
 		cache[pid] = s
 		return s
 	}
-	counted := map[uint32]bool{}
-	type edge struct {
-		pid       uint32
-		minCreate uint64
-		root      bool
+	ownerSample := read(owner)
+	if !ownerSample.ok {
+		if ownerSample.exited {
+			return 0, 0, fmt.Errorf("dialog owner process %d has exited", owner)
+		}
+		if ownerSample.readErr != nil {
+			return 0, 0, fmt.Errorf("reading dialog owner process %d: %w", owner, ownerSample.readErr)
+		}
+		return 0, 0, fmt.Errorf("cannot read dialog owner process %d", owner)
 	}
-	var todo []edge
-	for _, r := range candidates {
-		todo = append(todo, edge{pid: r, root: true})
+	if ownerSample.created > taken {
+		return 0, 0, fmt.Errorf("dialog owner process %d was created after the process snapshot", owner)
 	}
-	for len(todo) > 0 {
-		e := todo[len(todo)-1]
-		todo = todo[:len(todo)-1]
-		if e.pid == self || counted[e.pid] {
-			continue
-		}
-		s := read(e.pid)
-		// Check created > taken before isRoot so post-snapshot PIDs never
-		// warn, and check !s.ok after isRoot so OpenProcess errors on a
-		// candidate root (which set imageErr with ok=false) still warn once.
-		if s.ok && s.created > taken {
-			continue
-		}
-		if e.root && !isRoot(e.pid, s) {
-			continue
-		}
-		if !s.ok || s.created < e.minCreate {
-			continue
-		}
-		counted[e.pid] = true
-		// A process starting or exiting changes the count, which is a
-		// change too.
-		cpu += s.cpu
-		io += s.io + 1
-		for _, child := range children[e.pid] {
-			todo = append(todo, edge{pid: child, minCreate: s.created})
+	if ownerSample.ioErr != nil {
+		return 0, 0, fmt.Errorf("reading I/O counters of dialog owner process %d: %w", owner, ownerSample.ioErr)
+	}
+
+	roots := []procEdge{{pid: owner, root: true}}
+	// Collect sorted member PIDs so orphan checks run in deterministic order.
+	sortedMembers := make([]uint32, 0, len(members))
+	for pid := range members {
+		if pid != owner {
+			sortedMembers = append(sortedMembers, pid)
 		}
 	}
-	return cpu, io
+	slices.Sort(sortedMembers)
+	for _, pid := range sortedMembers {
+		ms := read(pid)
+		if !ms.ok {
+			if ms.exited {
+				continue
+			}
+			if ms.readErr != nil {
+				return 0, 0, fmt.Errorf("reading job process %d: %w", pid, ms.readErr)
+			}
+			return 0, 0, fmt.Errorf("cannot read job process %d", pid)
+		}
+		if ms.created > taken || ms.created < ownerSample.created {
+			continue
+		}
+		ppid, inSnap := parent[pid]
+		parentAlive := false
+		if inSnap && members[ppid] {
+			ps := read(ppid)
+			if !ps.ok && !ps.exited {
+				if ps.readErr != nil {
+					return 0, 0, fmt.Errorf("reading parent process %d of job process %d: %w", ppid, pid, ps.readErr)
+				}
+				return 0, 0, fmt.Errorf("cannot read parent process %d of job process %d", ppid, pid)
+			}
+			parentAlive = ps.ok && ps.created <= taken && ps.created <= ms.created
+		}
+		if !parentAlive {
+			roots = append(roots, procEdge{pid: pid, minCreate: ownerSample.created, root: true})
+		}
+	}
+
+	err = walkProcTree(roots, children, 0, taken, read, func(e procEdge, s procSample) (bool, error) {
+		if !members[e.pid] {
+			return false, nil
+		}
+		if !s.ok {
+			if s.exited {
+				return false, nil
+			}
+			if s.readErr != nil {
+				return false, fmt.Errorf("reading descendant process %d: %w", e.pid, s.readErr)
+			}
+			return false, fmt.Errorf("cannot read descendant process %d", e.pid)
+		}
+		if s.ioErr != nil {
+			return false, fmt.Errorf("reading I/O counters of process %d: %w", e.pid, s.ioErr)
+		}
+		ops += s.ioOps
+		bytes += s.ioBytes
+		return true, nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return ops, bytes, nil
 }
 
 // serviceImages maps the lower-case image names of the Windows Installer
@@ -487,7 +671,7 @@ func runContained(c *exec.Cmd, timeout time.Duration) (err error) {
 	supervised.kill = func() error { return killTree(p.kill, c.Process.Kill, p.exited) }
 	done := make(chan error, 1)
 	go func() { done <- c.Wait() }()
-	return supervise(c.Path, done, &supervised, timeout, newWatch(p.activity, &out, InactivityTimeout, InactivityMode))
+	return supervise(c.Path, done, &supervised, timeout, newWatch(p.activity, p.dialogActivity, &out, InactivityTimeout, InactivityMode))
 }
 
 // supervise returns the result of waiting for the command, received from done.
@@ -538,7 +722,13 @@ func supervise(name string, done <-chan error, p *contained, timeout time.Durati
 			o := observation{unattended: w.unattended()}
 			o.cpu, o.io, o.err = w.sample()
 			if p.dialog != nil {
-				o.title, o.dialog = p.dialog(o.unattended)
+				if info, ok := p.dialog(o.unattended); ok {
+					o.dlg = dialogObs{shown: true, title: info.title, text: info.text, owner: info.owner}
+					if w.dialogSample != nil {
+						o.dlg.sampled = true
+						o.dlg.sample, o.dlg.err = w.dialogSample(info.owner)
+					}
+				}
 			}
 			o.exited = p.exited()
 			for _, d := range s.step(o) {
@@ -555,16 +745,27 @@ func supervise(name string, done <-chan error, p *contained, timeout time.Durati
 	}
 }
 
+// dialogObs holds the dialog facts collected on one tick of a watch.
+type dialogObs struct {
+	shown   bool
+	title   string
+	text    string
+	owner   uint32
+	sampled bool
+	sample  dialogSample
+	err     error
+}
+
 // observation is what supervise sees on one tick of a watch: the activity
-// samples or the error reading them, the title of a dialog if the command
-// shows one, whether nobody can answer it, and whether the command itself has
-// exited.
+// samples or the error reading them, any dialog observed together with its
+// owner-subtree sample, whether nobody can answer a dialog, and whether the
+// command itself has exited.
 type observation struct {
-	cpu, io            uint64
-	err                error
-	title              string
-	dialog, unattended bool
-	exited             bool
+	cpu, io    uint64
+	err        error
+	dlg        dialogObs
+	unattended bool
+	exited     bool
 }
 
 // action is what a decision asks supervise to do.
@@ -596,16 +797,28 @@ func (d decision) error() error {
 	return fmt.Errorf("%w: %s", d.err, fmt.Sprintf(d.format, d.args...))
 }
 
+// dialogBase records the last successful owner-subtree sample for a dialog
+// across ticks, kept outside dialogStretch so resetting a stretch does not
+// lose the baseline when unrelated job members keep job-wide I/O moving.
+type dialogBase struct {
+	owner  uint32
+	sample dialogSample
+	valid  bool
+}
+
 // watchState is what supervise remembers between ticks of the watch w of the
 // command name: the last samples, the number of ticks since they changed,
 // whether that stretch of inactivity was warned about, whether a failure to
-// read the activity was, and the current dialog stretch.
+// read the activity or the dialog owner's I/O was warned about, the last valid
+// dialog owner baseline, and the current dialog stretch.
 type watchState struct {
 	w                  *watch
 	name               string
 	lastCPU, lastIO    uint64
 	idle               int
 	warned, unreadable bool
+	dialogUnreadable   bool
+	dialogBase         dialogBase
 	dialogStretch
 }
 
@@ -618,6 +831,21 @@ type dialogStretch struct {
 	dialogHandled, wasAnswerable bool
 	dialogWarned                 bool
 	warnedTitle                  string
+}
+
+// dialogSampleChanged reports whether cur shows meaningful work compared to
+// prev. Any change in strict counters, any decrease in subtree totals (such as
+// a descendant exiting), or a subtree increase above dialogIOFloorOps or
+// dialogIOFloorBytes counts as work.
+func dialogSampleChanged(cur, prev dialogSample) bool {
+	if cur.strict != prev.strict {
+		return true
+	}
+	if cur.subtreeOps < prev.subtreeOps || cur.subtreeBytes < prev.subtreeBytes {
+		return true
+	}
+	return cur.subtreeOps-prev.subtreeOps > dialogIOFloorOps ||
+		cur.subtreeBytes-prev.subtreeBytes > dialogIOFloorBytes
 }
 
 // step updates s with the observation of one tick and returns what supervise
@@ -634,7 +862,29 @@ func (s *watchState) step(o observation) []decision {
 	ioChanged := o.err != nil || o.io != s.lastIO
 	active := ioChanged || o.cpu != s.lastCPU
 	s.lastCPU, s.lastIO = o.cpu, o.io
-	answerable := o.dialog && !o.unattended
+	if o.dlg.shown && o.dlg.err != nil && !s.dialogUnreadable {
+		ds = append(ds, decision{
+			action: actWarn,
+			format: "Cannot read the I/O of the process showing %s in %s, so I/O anywhere in the job decides whether the dialog is stuck: %v",
+			args:   []any{describeDialog(o.dlg.title, o.dlg.text), s.name, o.dlg.err},
+		})
+		s.dialogUnreadable = true
+	}
+	// Narrow ioChanged to the dialog owner's subtree once a baseline exists
+	// for that owner. Without a valid baseline, when the owner changed, or
+	// when either sample failed, job-wide ioChanged decides so a dialog is
+	// never reported later than job-wide I/O alone would report it.
+	dialogIOChanged := ioChanged
+	if o.dlg.shown && ioChanged && o.err == nil && o.dlg.sampled && o.dlg.err == nil &&
+		s.dialogBase.valid && o.dlg.owner == s.dialogBase.owner {
+		dialogIOChanged = dialogSampleChanged(o.dlg.sample, s.dialogBase.sample)
+	}
+	if o.dlg.shown && o.dlg.sampled && o.dlg.err == nil {
+		s.dialogBase = dialogBase{owner: o.dlg.owner, sample: o.dlg.sample, valid: true}
+	} else {
+		s.dialogBase = dialogBase{}
+	}
+	answerable := o.dlg.shown && !o.unattended
 	// Dismissing a dialog may use negligible CPU and no I/O, so start a fresh
 	// inactivity window once a user-answerable dialog closes. On an active tick
 	// the activity does that, and logs the end of a warned stretch.
@@ -643,8 +893,8 @@ func (s *watchState) step(o observation) []decision {
 	}
 	s.wasAnswerable = answerable
 	// A dialog's message loop uses CPU time, so a command showing one counts
-	// as stuck as long as it does no I/O.
-	if o.dialog && !ioChanged {
+	// as stuck as long as its owner subtree does no meaningful I/O.
+	if o.dlg.shown && !dialogIOChanged {
 		s.dialogSeen++
 	} else {
 		// Logging the end of a warned stretch tells which dialogs enforce
@@ -653,23 +903,24 @@ func (s *watchState) step(o observation) []decision {
 		shown := time.Duration(s.dialogSeen) * s.w.interval
 		switch {
 		case !s.dialogWarned:
-		case !o.dialog:
+		case !o.dlg.shown:
 			ds = append(ds, decision{action: actResume, format: "%s no longer shows %q after %v with nobody to answer it", args: []any{s.name, s.warnedTitle, shown}})
-		case o.err == nil:
+		case o.err == nil && o.dlg.err == nil:
 			ds = append(ds, decision{action: actResume, format: "%s did I/O again after showing %q for %v with nobody to answer it", args: []any{s.name, s.warnedTitle, shown}})
 		}
 		s.dialogStretch = dialogStretch{wasAnswerable: s.wasAnswerable}
 	}
 	if !s.dialogHandled && time.Duration(s.dialogSeen)*s.w.interval >= s.w.grace && !o.exited {
 		s.dialogHandled = true
+		desc := describeDialog(o.dlg.title, o.dlg.text)
 		switch {
 		case answerable:
-			ds = append(ds, decision{action: actInfo, format: "%s shows %q, which a user can answer", args: []any{s.name, o.title}})
+			ds = append(ds, decision{action: actInfo, format: "%s shows %s, which a user can answer", args: []any{s.name, desc}})
 		case !s.w.monitor:
-			return append(ds, decision{action: actKill, err: ErrDialog, format: "%s was killed after showing a dialog for %v: %q", args: []any{s.name, s.w.grace, o.title}})
+			return append(ds, decision{action: actKill, err: ErrDialog, format: "%s was killed after showing a dialog for %v: %s", args: []any{s.name, s.w.grace, desc}})
 		default:
-			ds = append(ds, decision{action: actWarn, format: "%s has shown %q for %v with nobody to answer it; it would have been killed with inactivitymode %s", args: []any{s.name, o.title, s.w.grace, InactivityEnforce}})
-			s.dialogWarned, s.warnedTitle = true, o.title
+			ds = append(ds, decision{action: actWarn, format: "%s has shown %s for %v with nobody to answer it; it would have been killed with inactivitymode %s", args: []any{s.name, desc, s.w.grace, InactivityEnforce}})
+			s.dialogWarned, s.warnedTitle = true, o.dlg.title
 		}
 	}
 	if active {
@@ -691,7 +942,7 @@ func (s *watchState) step(o observation) []decision {
 	}
 	if !s.warned {
 		if answerable {
-			ds = append(ds, decision{action: actWarn, format: "%s has had no activity for %v but shows %q, which a user can answer", args: []any{s.name, s.w.limit, o.title}})
+			ds = append(ds, decision{action: actWarn, format: "%s has had no activity for %v but shows %s, which a user can answer", args: []any{s.name, s.w.limit, describeDialog(o.dlg.title, o.dlg.text)}})
 		} else {
 			ds = append(ds, decision{action: actWarn, format: "%s has had no activity for %v; it would have been killed with inactivitymode %s", args: []any{s.name, s.w.limit, InactivityEnforce}})
 		}
@@ -714,11 +965,11 @@ func (b *byteCounter) Write(p []byte) (int, error) {
 // interval, and the command is inactive once neither has changed for limit.
 // monitor makes inactivity call warn instead of killing the command. grace is
 // how long the command may meet the stuck-dialog condition of ErrDialog before
-// it is acted on. info logs
-// dialogs that a user can answer. unattended reports whether nobody can answer
+// it is acted on. info logs dialogs that a user can answer. unattended reports whether nobody can answer
 // a dialog; supervise calls it once per tick.
 type watch struct {
 	sample                 func() (cpu, io uint64, err error)
+	dialogSample           func(owner uint32) (dialogSample, error)
 	limit, interval, grace time.Duration
 	ticks                  <-chan time.Time
 	monitor                bool
@@ -737,9 +988,11 @@ var raiseLimitWarning sync.Once
 
 // newWatch returns a watch that counts both the output written to out and
 // activity as activity, or nil if activity is nil, limit is not positive or
-// mode is InactivityOff. Output alone is not enough because installers can be
-// busy for a long time without writing anything.
-func newWatch(activity func() (cpu, io uint64, err error), out *byteCounter, limit time.Duration, mode string) *watch {
+// mode is InactivityOff. When dialogActivity is non-nil, dialog ticks also
+// attribute I/O to the dialog owner's subtree while counting output as strict
+// activity. Output alone is not enough because installers can be busy for a
+// long time without writing anything.
+func newWatch(activity func() (cpu, io uint64, err error), dialogActivity func(owner uint32) (dialogSample, error), out *byteCounter, limit time.Duration, mode string) *watch {
 	if activity == nil || limit <= 0 || mode == InactivityOff {
 		return nil
 	}
@@ -753,6 +1006,14 @@ func newWatch(activity func() (cpu, io uint64, err error), out *byteCounter, lim
 	if grace <= 0 {
 		grace = limit
 	}
+	var ds func(owner uint32) (dialogSample, error)
+	if dialogActivity != nil {
+		ds = func(owner uint32) (dialogSample, error) {
+			s, err := dialogActivity(owner)
+			s.strict += out.n.Load()
+			return s, err
+		}
+	}
 	return &watch{
 		// Service processes exiting can shrink n while out grows, though exact
 		// cancellation on the same tick is negligible.
@@ -760,8 +1021,9 @@ func newWatch(activity func() (cpu, io uint64, err error), out *byteCounter, lim
 			cpu, n, err := activity()
 			return cpu, n + out.n.Load(), err
 		},
-		limit: limit,
-		grace: grace,
+		dialogSample: ds,
+		limit:        limit,
+		grace:        grace,
 		// Sampling about six times per limit keeps the overshoot small.
 		interval: max(min(10*time.Second, limit/6), minInterval),
 		// Only an explicit enforce kills; anything else, such as a typo, monitors.
